@@ -997,11 +997,10 @@ impl App {
                 self.needs_clear = true;
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if inside(self.sidebar_toggle_area)
-                    || (!self.sidebar_open && inside(self.sidebar_area))
-                {
+                if inside(self.sidebar_toggle_area) {
                     self.toggle_sidebar();
-                } else if self.sidebar_open && inside(self.sidebar_area) && row > self.sidebar_area.y
+                } else if inside(self.sidebar_area) && row > self.sidebar_area.y
+                    && row + 1 < self.sidebar_area.y + self.sidebar_area.height
                 {
                     let idx = (row - self.sidebar_area.y - 1) as usize;
                     if idx < self.channel_ids.len() {
@@ -1036,7 +1035,7 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(1)])
             .split(frame.area());
-        let side_w = if self.sidebar_open { 30 } else { 4 };
+        let side_w = if self.sidebar_open { 30 } else { 7 };
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(side_w), Constraint::Min(20)])
@@ -1066,90 +1065,90 @@ impl App {
             1,
         );
 
-        // Sidebar channel list (collapsible to a slim rail with `>>`)
-        if self.sidebar_open {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for r in &self.records {
-                if !r.from_pane.is_empty() {
-                    *counts.entry(&r.from_pane).or_default() += 1;
-                }
-                if !r.to_pane.is_empty() {
-                    *counts.entry(&r.to_pane).or_default() += 1;
-                }
+        // Sidebar channel list (collapses to a 7-col status+avatar rail; click `<<`/`>>` to toggle)
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for r in &self.records {
+            if !r.from_pane.is_empty() {
+                *counts.entry(&r.from_pane).or_default() += 1;
             }
-            let items: Vec<ListItem> = self
-                .channel_ids
-                .iter()
-                .map(|cid| {
-                    if cid == "#all" {
-                        return ListItem::new(Line::from(Span::styled(
-                            format!("# all ({})", self.records.len()),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        )));
-                    }
-                    let agent = self.agents.iter().find(|a| &a.pane_id == cid);
-                    let (icon, ic_col) = status_icon(agent.map(|a| a.status.as_str()).unwrap_or(""));
-                    let fam = self.agent_families.get(cid).map(String::as_str).unwrap_or("other");
-                    let name = self.agent_names.get(cid).map(String::as_str).unwrap_or(cid);
-                    let proj = self.agent_projects.get(cid).map(String::as_str).unwrap_or(cid);
-                    let n = counts.get(cid.as_str()).copied().unwrap_or(0);
-                    let mut spans = vec![
-                        Span::styled(format!("{icon} "), Style::default().fg(ic_col)),
-                        Span::raw(format!("{} ", avatar(cid, fam))),
-                        Span::styled(
-                            name.to_string(),
-                            Style::default()
-                                .fg(project_color(proj))
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ];
-                    if n > 0 {
-                        spans.push(Span::styled(
-                            format!(" ({n})"),
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                    if name != cid {
-                        spans.push(Span::styled(
-                            format!(" {cid}"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                    ListItem::new(Line::from(spans))
-                })
-                .collect();
-
-            let sidebar_border = if self.focus == Focus::Channels {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            let list = List::new(items)
-                .block(
-                    Block::default()
-                        .title(" CHANNELS ")
-                        .title_bottom(
-                            Line::from(Span::styled(" << ", Style::default().fg(Color::Cyan)))
-                                .right_aligned(),
-                        )
-                        .borders(Borders::ALL)
-                        .border_style(sidebar_border),
-                )
-                .highlight_style(Style::default().bg(Color::Rgb(45, 50, 65)));
-            frame.render_stateful_widget(list, body[0], &mut self.list_state);
-        } else {
-            let rail = Paragraph::new(Line::from(Span::styled(
-                format!("{}", self.records.len()),
-                Style::default().fg(Color::DarkGray),
-            )))
-            .block(
-                Block::default()
-                    .title_bottom(Line::from(Span::styled(" >> ", Style::default().fg(Color::Cyan))))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
-            frame.render_widget(rail, body[0]);
+            if !r.to_pane.is_empty() {
+                *counts.entry(&r.to_pane).or_default() += 1;
+            }
         }
+        let items: Vec<ListItem> = self
+            .channel_ids
+            .iter()
+            .map(|cid| {
+                if cid == "#all" {
+                    let label = if self.sidebar_open {
+                        format!("# all ({})", self.records.len())
+                    } else {
+                        format!("# {:<3}", self.records.len())
+                    };
+                    return ListItem::new(Line::from(Span::styled(
+                        label,
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                }
+                let agent = self.agents.iter().find(|a| &a.pane_id == cid);
+                let (icon, ic_col) = status_icon(agent.map(|a| a.status.as_str()).unwrap_or(""));
+                let fam = self.agent_families.get(cid).map(String::as_str).unwrap_or("other");
+                if !self.sidebar_open {
+                    return ListItem::new(Line::from(vec![
+                        Span::styled(format!("{icon} "), Style::default().fg(ic_col)),
+                        Span::raw(avatar(cid, fam)),
+                    ]));
+                }
+                let name = self.agent_names.get(cid).map(String::as_str).unwrap_or(cid);
+                let proj = self.agent_projects.get(cid).map(String::as_str).unwrap_or(cid);
+                let n = counts.get(cid.as_str()).copied().unwrap_or(0);
+                let mut spans = vec![
+                    Span::styled(format!("{icon} "), Style::default().fg(ic_col)),
+                    Span::raw(format!("{} ", avatar(cid, fam))),
+                    Span::styled(
+                        name.to_string(),
+                        Style::default()
+                            .fg(project_color(proj))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if n > 0 {
+                    spans.push(Span::styled(
+                        format!(" ({n})"),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if name != cid {
+                    spans.push(Span::styled(
+                        format!(" {cid}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+
+        let sidebar_border = if self.focus == Focus::Channels {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let side_block = if self.sidebar_open {
+            Block::default()
+                .title(" CHANNELS ")
+                .title_bottom(
+                    Line::from(Span::styled(" << ", Style::default().fg(Color::Cyan)))
+                        .right_aligned(),
+                )
+        } else {
+            Block::default().title_bottom(
+                Line::from(Span::styled(" >> ", Style::default().fg(Color::Cyan))).right_aligned(),
+            )
+        };
+        let list = List::new(items)
+            .block(side_block.borders(Borders::ALL).border_style(sidebar_border))
+            .highlight_style(Style::default().bg(Color::Rgb(45, 50, 65)));
+        frame.render_stateful_widget(list, body[0], &mut self.list_state);
 
         // Optional search / filter bar
         if self.search_open {
