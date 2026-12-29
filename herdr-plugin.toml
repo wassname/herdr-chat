@@ -2,28 +2,30 @@ id = "herdr-chat"
 name = "Herdr Chat"
 version = "0.1.0"
 min_herdr_version = "0.9.3"
-description = "Safer peer messaging CLI (`herdr-chat send`) and IRC/Matrix-style ratatui viewer (`herdr-chat tui`) for Herdr panes."
 platforms = ["linux", "macos"]
+description = "Safer peer messaging CLI (`herdr-chat send`) and terminal chat viewer (`herdr-chat tui`) for Herdr panes."
 
+# Downloads the matching GitHub Release binary into bin/ (falls back to cargo build).
 [[build]]
-command = ["sh", "scripts/build.sh"]
+platforms = ["linux", "macos"]
+command = ["bash", "herdr/install.sh"]
 
 [[panes]]
 id = "chat"
 title = "Peer Chat"
 placement = "split"
-command = ["sh", "-c", "BIN=\"$HERDR_PLUGIN_ROOT/bin/herdr-chat\"; [ -x \"$BIN\" ] || BIN=\"$HERDR_PLUGIN_ROOT/target/release/herdr-chat\"; exec \"$BIN\" tui"]
+command = ["bin/herdr-chat", "tui"]
 
 [[actions]]
 id = "open"
 title = "Peer Chat: toggle split"
 description = "Open Peer Chat in a split beside the current pane (focus if unfocused, close if focused)."
 contexts = ["pane", "workspace"]
-command = ["sh", "-c", "BIN=\"$HERDR_PLUGIN_ROOT/bin/herdr-chat\"; [ -x \"$BIN\" ] || BIN=\"$HERDR_PLUGIN_ROOT/target/release/herdr-chat\"; exec \"$BIN\" open"]
+command = ["bin/herdr-chat", "open"]
 
 [[actions]]
 id = "open-tab"
 title = "Peer Chat: toggle tab"
 description = "Open Peer Chat in its own tab (focus if unfocused, close if focused)."
 contexts = ["pane", "workspace"]
-command = ["sh", "-c", "BIN=\"$HERDR_PLUGIN_ROOT/bin/herdr-chat\"; [ -x \"$BIN\" ] || BIN=\"$HERDR_PLUGIN_ROOT/target/release/herdr-chat\"; exec \"$BIN\" open --tab"]
+command = ["bin/herdr-chat", "open", "--tab"]

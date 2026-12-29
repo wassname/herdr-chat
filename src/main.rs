@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const SKILL_MD: &str = include_str!("../SKILL.md");
+const SKILL_MD: &str = include_str!("../skills/herdr-chat/SKILL.md");
 
 #[derive(Parser)]
 #[command(

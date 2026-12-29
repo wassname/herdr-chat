@@ -12,7 +12,7 @@ herdr-chat tui --demo
 
 ## Messaging for agents
 
-The [herdr-chat skill](SKILL.md) shows coding agents how to message peer panes. Run `herdr-chat --skill` to print it for any agent.
+The [herdr-chat skill](skills/herdr-chat/SKILL.md) shows coding agents how to message peer panes. Run `herdr-chat --skill` to print it for any agent.
 
 ```sh
 herdr-chat send w2:p1 "Tests pass on commit abc123. Ready for review."
@@ -66,20 +66,15 @@ description = "toggle Peer Chat tab"
 
 ## Install
 
-Requires Herdr `>= 0.9.3`. Download a [prebuilt Linux binary](https://github.com/wassname/herdr-chat/releases/latest) (glibc 2.39+), install as a Herdr plugin (requires Rust `1.88+`), or build from a checkout:
+Requires Herdr `>= 0.9.3`. Install as a Herdr plugin (downloads a verified Linux release binary or builds with Rust `1.88+`, and links `~/.local/bin/herdr-chat` if `~/.local/bin` exists), grab a [prebuilt Linux binary](https://github.com/wassname/herdr-chat/releases/latest) (glibc 2.39+), or build from a checkout:
 
 ```sh
 # Install as a Herdr plugin
 herdr plugin install wassname/herdr-chat
 
-# Or build from a local checkout
-cargo install --path . --locked
-```
-
-To give agents short `herdr-chat send <pane>` reply links when installed via Herdr, put the plugin binary on your `PATH`:
-
-```sh
-ln -sf ~/.config/herdr/plugins/github/herdr-chat-*/bin/herdr-chat ~/.local/bin/herdr-chat
+# Or link a local checkout
+bash herdr/install.sh --build
+herdr plugin link "$PWD"
 ```
 
 ## Security scope

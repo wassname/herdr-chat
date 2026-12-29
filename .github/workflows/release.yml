@@ -28,9 +28,11 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: Check tag matches Cargo.toml version
+      - name: Check tag matches Cargo.toml and herdr-plugin.toml versions
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)"
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)"
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\([^"]*\)"$/\1/p' herdr-plugin.toml)"
       - name: Test and build
         run: |
           cargo +"$RUST_VERSION" test --locked
@@ -41,7 +43,7 @@ jobs:
         run: |
           mkdir dist
           archive="herdr-chat-linux-$ARCH.tar.gz"
-          tar -czf "dist/$archive" -C target/release herdr-chat -C "$GITHUB_WORKSPACE" LICENSE SKILL.md
+          tar -czf "dist/$archive" -C target/release herdr-chat -C "$GITHUB_WORKSPACE" LICENSE skills/herdr-chat/SKILL.md
           (cd dist && sha256sum "$archive" > "$archive.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
