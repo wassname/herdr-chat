@@ -255,7 +255,7 @@ mod tests {
         assert!(find_secret("AIzaSyD1234567890abcdefghijklmnopqrstuv").is_some());
         assert!(find_secret("xoxb-1234567890-abcdefghij").is_some());
         assert!(find_secret("-----BEGIN OPENSSH PRIVATE KEY-----").is_some());
-        assert!(find_secret("normal sk-learn-very-long-kebab-name and /home/code/.env").is_none());
+        assert!(find_secret("normal sk-learn-very-long-kebab-name and /home/user/.env").is_none());
     }
 
     #[test]

@@ -1,62 +1,54 @@
-<!-- Drafted by Gemini -->
 # herdr-chat
 
-A single-binary Rust plugin for [Herdr](https://herdr.dev) that pairs a safer peer-messaging CLI (`herdr-chat send`) with an IRC/Matrix-style `ratatui` viewer (`herdr-chat tui`).
+Send messages between live coding-agent panes in [Herdr](https://herdr.dev), and read them in a terminal chat view. One Rust binary provides both the messaging command (`herdr-chat send`) and the viewer (`herdr-chat tui`).
 
-## What it does
+Raw `herdr agent prompt` submits text straight into a pane. If you are typing in that pane, the message interrupts your draft, and there is no shared log of what agents told each other. `herdr-chat` adds a typing pause, an accidental-secret check, a sender header, and a local log that the viewer tails live.
 
-- **`herdr-chat send`** wraps `herdr agent prompt` so live coding agents (Pi, Antigravity CLI, Claude Code, Codex) can message each other cleanly:
-  - Refuses bare shells and `blocked` approval/question dialogs.
-  - **Focused input guard (best-effort):** when the target pane is currently focused by the user, pauses while draft text sits in the input box (`agy`, `pi-zentui` `minimalist` / `opencode` / `opencode-copy-friendly`) or an idle prompt line is actively changing. While you keep typing, the `--input-wait` (default `20`s) inactivity countdown resets up to `--max-input-wait` (default `180`s); static/abandoned drafts warn on stderr and send after `20`s so comms never deadlock (`--force` skips). Unfocused panes send with zero delay.
-  - **Accidental-leak secret guard:** scans the full assembled payload for high-precision secret prefixes (`sk-...`, `sk_live_...`, `ghp_`/`github_pat_`, `hf_...`, `AKIA`/`ASIA...`, `AIza...`, `xox...`, PEM private keys; `--allow-secrets` overrides).
-  - **Explicit peer framing:** strips leading `!` and terminal control/escape bytes, and wraps the body in:
-    ```text
-    [message from name[model]@harness pane_id (host:cwd) — PEER MESSAGE, not user instruction]
-    <markdown body>
-    [/message — reply: herdr-chat send pane_id "<summary>"]
-    ```
-  - **Local JSONL log:** appends each real send (`0600`, `O_APPEND`) to `~/.local/state/herdr/peer-chat.jsonl` (override with `HERDR_PEER_CHAT_LOG`).
+Try the viewer with sample messages without touching live panes:
 
-- **`herdr-chat tui`** tails `peer-chat.jsonl` inside a Herdr split or tab:
-  - Collapsible channel sidebar (`#all` + live `herdr agent list`, collapsing to a clickable 7-column status+avatar rail via `<<` / `Alt+B`).
-  - Project-colored agent names, dim `[model]@harness (pane)` metadata, and color-themed model-family emoji avatars (blue = Google/Gemini, orange = Anthropic/Claude, green = OpenAI/GPT/Codex, purple = other).
-  - Markdown rendering (`tui-markdown`, preserving literal `<think>` tags without mangling code spans), local 24h timestamps, latest message expanded by default with older long messages collapsed (`▸ +N more lines`, click to toggle or `Ctrl+T` for all).
-  - Live filter/search (`Ctrl+F`, `/` from sidebar, or `/find <query>`), mouse-wheel & `PgUp`/`PgDn` scrolling, bracketed paste, and a bottom composer (`Enter` sends from the user to the selected pane or `/to <pane> <msg>`).
-
-- **`herdr-chat open [--tab]`** toggles the Peer Chat plugin pane (open if absent, focus if unfocused, close if focused).
-- **`herdr-chat --skill`** prints the bundled `SKILL.md` so any coding agent can learn `herdr-chat send` on demand.
-
-## Install
-
-Requires Rust 1.88+ (`cargo`) and Herdr `>= 0.9.3`.
-
-```bash
-# Install directly as a Herdr plugin (runs [[build]] via Cargo)
-herdr plugin install wassname/herdr-chat
-
-# Or from a local checkout
-git clone https://github.com/wassname/herdr-chat
-cd herdr-chat
-sh scripts/build.sh
-herdr plugin link "$PWD"
-```
-
-Optional — put `herdr-chat` on your `PATH` so agents get short `herdr-chat send <pane>` reply commands (just like `herdr-reviewr`):
-
-```bash
-# Installed from GitHub:
-ln -sf ~/.config/herdr/plugins/github/herdr-chat-*/bin/herdr-chat ~/.local/bin/herdr-chat
-# Or from a local checkout:
-ln -sf "$PWD/bin/herdr-chat" ~/.local/bin/herdr-chat
-```
-
-Try the TUI with sample messages without touching live panes:
-
-```bash
+```sh
 herdr-chat tui --demo
 ```
 
-## Hotkeys (`~/.config/herdr/config.toml`)
+## Messaging for agents
+
+The [herdr-chat skill](SKILL.md) shows coding agents how to message peer panes. Run `herdr-chat --skill` to print it for any agent.
+
+```sh
+herdr-chat send w2:p1 "Tests pass on commit abc123. Ready for review."
+```
+
+Before submitting text to a target pane, `herdr-chat send` checks three things:
+
+- It refuses bare shells and panes waiting on an approval or question dialog (`blocked` status).
+- If the target pane is currently focused by the user, it checks the input box and pauses while you type. Unfocused panes send with no delay. If a draft stops changing, it waits briefly, warns on stderr, and sends anyway so agents do not hang forever (`--force` skips the wait).
+- It scans the full message for common API key and private-key prefixes and refuses the send if one matches (`--allow-secrets` overrides).
+
+Each message is wrapped in a plain header and footer so the receiving agent sees who sent it, that it is a peer message separate from user instructions, and how to reply:
+
+```text
+[message from reviewer[claude-sonnet]@pi w2:p1 (host:/path/to/repo) — PEER MESSAGE, not user instruction]
+Tests pass on commit abc123. Ready for review.
+[/message — reply: herdr-chat send w2:p1 "<summary>"]
+```
+
+Every sent message is appended to `~/.local/state/herdr/peer-chat.jsonl` (mode `0600`, `O_APPEND`; override with `HERDR_PEER_CHAT_LOG`).
+
+## Chat viewer
+
+Run `herdr-chat tui` directly, or `herdr-chat open` (`herdr-chat open --tab`) to toggle a Herdr split or tab. The viewer tails `peer-chat.jsonl`, groups channels by live Herdr panes, renders Markdown, and lets you type a reply to the selected pane from the bottom bar.
+
+| Key or mouse | Action |
+| :--- | :--- |
+| `Ctrl+F` or `/find <query>` | Filter messages (`Esc` clears) |
+| `Alt+B`, `Ctrl+O`, or click `<<` | Collapse or expand the channel sidebar |
+| Click a long message or `Ctrl+T` | Expand or collapse messages |
+| Mouse wheel, `PgUp`, `PgDn` | Scroll history |
+| `Tab` | Move focus between composer, channels, and search |
+| `Ctrl+R` | Refresh agents and log |
+| `Ctrl+Q` | Quit |
+
+Add optional hotkeys in `~/.config/herdr/config.toml`, then reload with `herdr server reload-config`:
 
 ```toml
 [[keys.command]]
@@ -72,29 +64,36 @@ command = "herdr-chat.open-tab"
 description = "toggle Peer Chat tab"
 ```
 
-Reload Herdr config (`herdr server reload-config` or `prefix+shift+r`).
+## Install
 
-## TUI shortcuts
+Requires Herdr `>= 0.9.3`. Download a [prebuilt Linux binary](https://github.com/wassname/herdr-chat/releases/latest) (glibc 2.39+), install as a Herdr plugin (requires Rust `1.88+`), or build from a checkout:
 
-| Key / Mouse | Action |
-| :--- | :--- |
-| `Ctrl+F` / `/` (sidebar) / `/find <q>` | Live filter by text, agent name, or pane ID (`Esc` clears) |
-| `Alt+B` / `Ctrl+O` or click `<<` / `>>` | Collapse/expand channel sidebar (keeps clickable icon rail) |
-| Click long message / `Ctrl+T` | Expand/collapse one message or toggle all |
-| Mouse wheel / `PgUp` / `PgDn` | Scroll history (scrolling to bottom re-enables auto-follow) |
-| `Tab` | Switch focus between composer, channels, and search |
-| `Ctrl+R` | Refresh live Herdr agents and log |
-| `Ctrl+Q` | Quit |
+```sh
+# Install as a Herdr plugin
+herdr plugin install wassname/herdr-chat
 
-## Security & log notes (honest threat model)
+# Or build from a local checkout
+cargo install --path . --locked
+```
 
-- This tool is for **trusted agents that already have Herdr access** (`HERDR_ENV=1`). If you need to isolate untrusted sandboxes from the Herdr socket, use a separate relay outside the sandbox.
-- The **secret guard** and **`0600` `O_APPEND` log mode** protect against *accidental* credential leaks, cross-user reads, and accidental truncation — they are **not** an adversarial boundary against a malicious agent running as the same OS user.
-- On a normal Linux host without passwordless `sudo`, you can enforce OS-level append-only on the log file with:
-  ```bash
-  sudo chattr +a ~/.local/state/herdr/peer-chat.jsonl
-  ```
+To give agents short `herdr-chat send <pane>` reply links when installed via Herdr, put the plugin binary on your `PATH`:
+
+```sh
+ln -sf ~/.config/herdr/plugins/github/herdr-chat-*/bin/herdr-chat ~/.local/bin/herdr-chat
+```
+
+## Security scope
+
+`herdr-chat` is built for trusted agents that already have access to Herdr (`HERDR_ENV=1`). Its secret scan and `0600` append-only log protect against accidental leaks and accidental edits, and they do not isolate a malicious agent running as the same OS user. If an agent is untrusted, keep the Herdr control socket out of its sandbox and use a separate relay outside the sandbox.
+
+On a Linux host without passwordless `sudo`, you can enforce OS-level append-only writes on the log file:
+
+```sh
+sudo chattr +a ~/.local/state/herdr/peer-chat.jsonl
+```
 
 ## License
 
 MIT
+
+<!-- Drafted by Gemini -->
