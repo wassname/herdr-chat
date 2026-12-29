@@ -360,6 +360,7 @@ struct App {
     input: Input,
     scroll: usize,
     follow_tail: bool,
+    needs_clear: bool,
     expanded: HashSet<usize>,
     expand_all: bool,
     row_to_record: Vec<Option<usize>>,
@@ -459,6 +460,7 @@ impl App {
             input: Input::default(),
             scroll: 0,
             follow_tail: true,
+            needs_clear: false,
             expanded: HashSet::new(),
             expand_all: false,
             row_to_record: Vec::new(),
@@ -628,6 +630,7 @@ impl App {
         if !self.sidebar_open && self.focus == Focus::Channels {
             self.focus = Focus::Composer;
         }
+        self.needs_clear = true;
     }
 
     fn build_log_lines(&self, inner_w: usize) -> Vec<(Option<usize>, Line<'static>)> {
@@ -787,12 +790,14 @@ impl App {
         if raw == "/all" {
             self.list_state.select(Some(0));
             self.follow_tail = true;
+            self.needs_clear = true;
             return;
         }
         if let Some(q) = raw.strip_prefix("/find ").or_else(|| raw.strip_prefix("/search ")) {
             self.search = Input::from(q.trim());
             self.search_open = true;
             self.follow_tail = true;
+            self.needs_clear = true;
             return;
         }
         if raw == "/find" || raw == "/search" {
@@ -862,12 +867,14 @@ impl App {
                 KeyCode::Char('r') => {
                     self.refresh_agents();
                     self.poll_log();
+                    self.needs_clear = true;
                     self.set_status("Refreshed");
                     return false;
                 }
                 KeyCode::Char('f') => {
                     self.search_open = true;
                     self.focus = Focus::Search;
+                    self.needs_clear = true;
                     return false;
                 }
                 KeyCode::Char('b') => {
@@ -877,6 +884,7 @@ impl App {
                 KeyCode::Char('e') => {
                     self.expand_all = !self.expand_all;
                     self.expanded.clear();
+                    self.needs_clear = true;
                     self.set_status(if self.expand_all {
                         "Expanded all messages"
                     } else {
@@ -901,9 +909,11 @@ impl App {
             KeyCode::PageUp => {
                 self.follow_tail = false;
                 self.scroll = self.scroll.saturating_sub(10);
+                self.needs_clear = true;
             }
             KeyCode::PageDown => {
                 self.scroll = self.scroll.saturating_add(10);
+                self.needs_clear = true;
             }
             _ if self.focus == Focus::Search => match key.code {
                 KeyCode::Esc => {
@@ -911,6 +921,7 @@ impl App {
                     self.search_open = false;
                     self.focus = Focus::Composer;
                     self.follow_tail = true;
+                    self.needs_clear = true;
                 }
                 KeyCode::Enter => {
                     self.focus = Focus::Composer;
@@ -919,6 +930,7 @@ impl App {
                 _ => {
                     self.search.handle_event(&Event::Key(key));
                     self.follow_tail = true;
+                    self.needs_clear = true;
                 }
             },
             _ if self.focus == Focus::Channels => match key.code {
@@ -926,17 +938,20 @@ impl App {
                 KeyCode::Char('/') => {
                     self.search_open = true;
                     self.focus = Focus::Search;
+                    self.needs_clear = true;
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     let i = self.list_state.selected().unwrap_or(0).saturating_sub(1);
                     self.list_state.select(Some(i));
                     self.follow_tail = true;
+                    self.needs_clear = true;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     let max = self.channel_ids.len().saturating_sub(1);
                     let i = (self.list_state.selected().unwrap_or(0) + 1).min(max);
                     self.list_state.select(Some(i));
                     self.follow_tail = true;
+                    self.needs_clear = true;
                 }
                 KeyCode::Enter => {
                     self.focus = Focus::Composer;
@@ -948,6 +963,7 @@ impl App {
                     self.search.reset();
                     self.search_open = false;
                     self.follow_tail = true;
+                    self.needs_clear = true;
                 }
                 KeyCode::Enter => self.submit_input(),
                 _ => {
@@ -964,9 +980,11 @@ impl App {
             MouseEventKind::ScrollUp if inside(self.log_area) => {
                 self.follow_tail = false;
                 self.scroll = self.scroll.saturating_sub(3);
+                self.needs_clear = true;
             }
             MouseEventKind::ScrollDown if inside(self.log_area) => {
                 self.scroll = self.scroll.saturating_add(3);
+                self.needs_clear = true;
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(self.sidebar_toggle_area)
@@ -979,6 +997,7 @@ impl App {
                     if idx < self.channel_ids.len() {
                         self.list_state.select(Some(idx));
                         self.follow_tail = true;
+                        self.needs_clear = true;
                     }
                 } else if self.search_open && inside(self.search_area) {
                     self.focus = Focus::Search;
@@ -992,6 +1011,7 @@ impl App {
                             self.expanded.insert(rec_idx);
                         }
                         self.follow_tail = false;
+                        self.needs_clear = true;
                     }
                 } else if inside(self.composer_area) {
                     self.focus = Focus::Composer;
@@ -1295,6 +1315,10 @@ pub fn run(log: Option<PathBuf>, demo: bool) -> Result<ExitCode, String> {
             last_agents = Instant::now();
         }
 
+        if app.needs_clear {
+            let _ = terminal.clear();
+            app.needs_clear = false;
+        }
         terminal
             .draw(|f| app.render(f))
             .map_err(|e| format!("draw error: {e}"))?;
@@ -1303,6 +1327,7 @@ pub fn run(log: Option<PathBuf>, demo: bool) -> Result<ExitCode, String> {
             match event::read().map_err(|e| format!("event error: {e}"))? {
                 Event::Key(k) => quit = app.handle_key(k),
                 Event::Mouse(m) => app.handle_mouse(m.kind, m.column, m.row),
+                Event::Resize(_, _) => app.needs_clear = true,
                 _ => {}
             }
         }
