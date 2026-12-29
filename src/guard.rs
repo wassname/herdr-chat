@@ -245,4 +245,34 @@ mod tests {
         let framed_user_msg = vecs(&[&rule, "", " prior sent msg", "", &rule, "assistant", "▎ "]);
         assert_eq!(extract_draft("pi", &framed_user_msg), None);
     }
+
+    #[test]
+    fn extract_draft_all_rails_prompts_and_anti_fp() {
+        let rule = "─".repeat(40);
+        for rail in ["│", "┃", "▎", "▌", "|"] {
+            let lines = vecs(&[
+                &format!("── ⠋ Working {}", "─".repeat(25)),
+                &format!("{rail} "),
+                &format!("{rail} hold on"),
+                &format!("{rail} "),
+                &format!("{rail} sonnet-4  Anthropic  high"),
+                &format!("── ↓ 3 more {}", "─".repeat(25)),
+            ]);
+            assert_eq!(extract_draft("pi", &lines).as_deref(), Some("hold on"));
+        }
+        for prompt in ["› ", "> ", "❯ ", ""] {
+            let lines = vecs(&[&rule, "", &format!("{prompt}wait"), "", " sonnet-4  Anthropic", &rule]);
+            assert_eq!(extract_draft("pi", &lines).as_deref(), Some("wait"));
+        }
+        // High-in-scrollback rounded box must not FP when using accent-rail.
+        let mut scrollback = vecs(&["╭─ diagram ────╮", "│ not a draft  │", "╰──────────────╯"]);
+        scrollback.extend((0..18).map(|_| "assistant line".to_string()));
+        scrollback.push("▎ ".to_string());
+        assert_eq!(extract_draft("pi", &scrollback), None);
+
+        // Unrecognized harnesses return None (fall back to focused prompt-line change check).
+        assert_eq!(extract_draft("pi", &vecs(&[&rule, "some text", &rule])), None);
+        assert_eq!(extract_draft("claude", &vecs(&[&rule, "❯ Try asking...", &rule])), None);
+        assert_eq!(extract_draft("codex", &vecs(&[&rule, "› Ask anything", &rule])), None);
+    }
 }

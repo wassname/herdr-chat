@@ -81,7 +81,7 @@ fn fnv1a(s: &str) -> usize {
 fn model_family(model: &str, harness: &str) -> &'static str {
     let m = model.to_lowercase();
     let h = harness.to_lowercase();
-    if ["gemini", "gemma", "neon", "helium", "carbon", "hydrogen"]
+    if ["gemini", "gemma"]
         .iter()
         .any(|k| m.contains(k))
         || (m.is_empty() && (h == "agy" || h == "gemini"))
@@ -95,7 +95,7 @@ fn model_family(model: &str, harness: &str) -> &'static str {
     {
         return "anthropic";
     }
-    if ["gpt", "codex", "openai", "astra", "sol", "o1", "o3", "o4"]
+    if ["gpt", "codex", "openai", "o1", "o3", "o4"]
         .iter()
         .any(|k| m.contains(k))
         || (m.is_empty() && h == "codex")
@@ -296,49 +296,49 @@ fn list_herdr_agents() -> Vec<AgentInfo> {
 fn demo_data() -> (Vec<AgentInfo>, Vec<ChatRecord>) {
     let agents = vec![
         AgentInfo {
-            pane_id: "w41:p3Z".into(),
+            pane_id: "w1:p1".into(),
             agent: "pi".into(),
             status: "working".into(),
-            label: "cg2_supervise".into(),
-            cwd: "/workspace/2026/character-constitutions".into(),
+            label: "planner".into(),
+            cwd: "/projects/api-service".into(),
         },
         AgentInfo {
-            pane_id: "w41:p3G".into(),
+            pane_id: "w1:p2".into(),
             agent: "agy".into(),
             status: "done".into(),
-            label: "sweeper".into(),
-            cwd: "/workspace/2026/character-constitutions".into(),
+            label: "worker".into(),
+            cwd: "/projects/api-service".into(),
         },
         AgentInfo {
-            pane_id: "w76:p1".into(),
+            pane_id: "w2:p1".into(),
             agent: "claude".into(),
             status: "idle".into(),
             label: "reviewer".into(),
-            cwd: "/workspace/libgen-text2".into(),
+            cwd: "/projects/web-client".into(),
         },
     ];
     let now = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let records = vec![
         ChatRecord {
             ts: now.clone(),
-            from_pane: "w41:p3Z".into(),
-            from_sender: "cg2_supervise[gemini-4-neon]@pi w41:p3Z (coi-nixos:/workspace/2026/character-constitutions)".into(),
-            to_pane: "w41:p3G".into(),
-            to_target: "w41:p3G".into(),
+            from_pane: "w1:p1".into(),
+            from_sender: "planner[gemini-2.5-pro]@pi w1:p1 (devbox:/projects/api-service)".into(),
+            to_pane: "w1:p2".into(),
+            to_target: "w1:p2".into(),
             to_agent: "agy".into(),
-            to_name: "sweeper".into(),
-            body: "Check **KL** on layer 18 (`<think>` untouched) before queueing `seed-43`.".into(),
+            to_name: "worker".into(),
+            body: "Check **retry backoff** in `src/client.rs` (preserve `<think>` logs) before running integration tests.".into(),
             ok: true,
         },
         ChatRecord {
             ts: now,
-            from_pane: "w76:p1".into(),
-            from_sender: "reviewer[claude-opus]@claude w76:p1 (coi-nixos:/workspace/libgen-text2)".into(),
-            to_pane: "w41:p3Z".into(),
-            to_target: "w41:p3Z".into(),
+            from_pane: "w2:p1".into(),
+            from_sender: "reviewer[claude-sonnet]@claude w2:p1 (devbox:/projects/web-client)".into(),
+            to_pane: "w1:p1".into(),
+            to_target: "w1:p1".into(),
             to_agent: "pi".into(),
-            to_name: "cg2_supervise".into(),
-            body: "- `4g_spec_guard` looks clean\n- Ready to wire in `herdr-chat` Rust TUI!".into(),
+            to_name: "planner".into(),
+            body: "- Schema diff looks clean\n- Ready to merge once `worker` finishes the test pass.".into(),
             ok: true,
         },
     ];
@@ -1377,15 +1377,15 @@ mod tests {
     fn search_filter_and_sidebar_toggle() {
         let mut app = App::new(PathBuf::from("/tmp/nonexistent.jsonl"), true);
         assert_eq!(app.records.len(), 2);
-        app.search = Input::from("seed-43");
+        app.search = Input::from("backoff");
         let matched: Vec<_> = app.records.iter().filter(|r| app.matches_channel(r)).collect();
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].from_pane, "w41:p3Z");
+        assert_eq!(matched[0].from_pane, "w1:p1");
 
         app.search = Input::from("reviewer");
         let matched: Vec<_> = app.records.iter().filter(|r| app.matches_channel(r)).collect();
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].from_pane, "w76:p1");
+        assert_eq!(matched[0].from_pane, "w2:p1");
 
         assert!(app.sidebar_open);
         app.focus = Focus::Channels;

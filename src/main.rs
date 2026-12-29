@@ -6,11 +6,21 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+const SKILL_MD: &str = include_str!("../SKILL.md");
+
 #[derive(Parser)]
-#[command(name = "herdr-chat", about = "Safer Herdr peer messaging and IRC/Matrix-style TUI")]
+#[command(
+    name = "herdr-chat",
+    version,
+    about = "Safer Herdr peer messaging and IRC/Matrix-style TUI"
+)]
 struct Cli {
+    /// Print the bundled agent skill file (SKILL.md) and exit
+    #[arg(long)]
+    skill: bool,
+
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -26,13 +36,28 @@ enum Command {
         #[arg(long)]
         demo: bool,
     },
+    /// Toggle the Peer Chat plugin pane in Herdr (open / focus / close)
+    Open {
+        /// Open in its own tab instead of a split pane
+        #[arg(long)]
+        tab: bool,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let res = match cli.command {
+    if cli.skill {
+        print!("{SKILL_MD}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(cmd) = cli.command else {
+        eprintln!("Usage: herdr-chat <send|tui|open|--skill> (try --help)");
+        return ExitCode::from(2);
+    };
+    let res = match cmd {
         Command::Send(args) => send::run(args),
         Command::Tui { log, demo } => tui::run(log, demo),
+        Command::Open { tab } => send::toggle_pane(tab),
     };
     match res {
         Ok(code) => code,
