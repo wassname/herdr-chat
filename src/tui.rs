@@ -129,6 +129,16 @@ fn status_icon(status: &str) -> (&'static str, Color) {
     }
 }
 
+fn format_local_time(ts: &str) -> String {
+    if let Ok(t) = ts.parse::<Timestamp>() {
+        return t
+            .to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%H:%M:%S")
+            .to_string();
+    }
+    ts.get(11..19).unwrap_or("??:??:??").to_string()
+}
+
 fn basename(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -646,7 +656,7 @@ impl App {
         let last_match_idx = matching.last().map(|(i, _)| *i);
         let matched = matching.len();
         for (idx, rec) in matching {
-            let ts = rec.ts.get(11..19).unwrap_or("??:??:??");
+            let ts = format_local_time(&rec.ts);
             let from_pane = if rec.from_pane.is_empty() { "?" } else { &rec.from_pane };
             let to_pane = if !rec.to_pane.is_empty() {
                 &rec.to_pane
@@ -1353,6 +1363,15 @@ mod tests {
         assert!(joined.contains("zero <think> touch"), "got: {joined}");
         assert!(joined.contains("bold"));
         assert!(joined.contains("code"));
+    }
+
+    #[test]
+    fn format_local_time_parses_rfc3339_and_falls_back() {
+        let out = format_local_time("2026-12-29T07:43:11Z");
+        assert_eq!(out.len(), 8);
+        assert_eq!(&out[2..3], ":");
+        assert_eq!(&out[5..6], ":");
+        assert_eq!(format_local_time("bad"), "??:??:??");
     }
 
     #[test]
