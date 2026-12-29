@@ -339,6 +339,7 @@ fn demo_data() -> (Vec<AgentInfo>, Vec<ChatRecord>) {
 enum Focus {
     Composer,
     Channels,
+    Search,
 }
 
 struct App {
@@ -353,6 +354,9 @@ struct App {
     channel_ids: Vec<String>,
     list_state: ListState,
     focus: Focus,
+    sidebar_open: bool,
+    search_open: bool,
+    search: Input,
     input: Input,
     scroll: usize,
     follow_tail: bool,
@@ -361,6 +365,8 @@ struct App {
     row_to_record: Vec<Option<usize>>,
     status_msg: Option<(String, Instant)>,
     sidebar_area: Rect,
+    sidebar_toggle_area: Rect,
+    search_area: Rect,
     log_area: Rect,
     composer_area: Rect,
     send_tx: mpsc::Sender<Result<(), String>>,
@@ -447,6 +453,9 @@ impl App {
             channel_ids: vec!["#all".to_string()],
             list_state,
             focus: Focus::Composer,
+            sidebar_open: true,
+            search_open: false,
+            search: Input::default(),
             input: Input::default(),
             scroll: 0,
             follow_tail: true,
@@ -455,6 +464,8 @@ impl App {
             row_to_record: Vec::new(),
             status_msg: None,
             sidebar_area: Rect::default(),
+            sidebar_toggle_area: Rect::default(),
+            search_area: Rect::default(),
             log_area: Rect::default(),
             composer_area: Rect::default(),
             send_tx,
@@ -588,7 +599,35 @@ impl App {
 
     fn matches_channel(&self, rec: &ChatRecord) -> bool {
         let ch = self.current_channel();
-        ch == "#all" || rec.from_pane == ch || rec.to_pane == ch || rec.to_target == ch
+        if ch != "#all" && rec.from_pane != ch && rec.to_pane != ch && rec.to_target != ch {
+            return false;
+        }
+        let q = self.search.value().trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let from_name = self.agent_names.get(&rec.from_pane).map(String::as_str).unwrap_or("");
+        let to_name = self.agent_names.get(&rec.to_pane).map(String::as_str).unwrap_or("");
+        [
+            rec.body.as_str(),
+            rec.from_sender.as_str(),
+            rec.from_pane.as_str(),
+            rec.to_pane.as_str(),
+            rec.to_target.as_str(),
+            rec.to_name.as_str(),
+            rec.to_agent.as_str(),
+            from_name,
+            to_name,
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(&q))
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open && self.focus == Focus::Channels {
+            self.focus = Focus::Composer;
+        }
     }
 
     fn build_log_lines(&self, inner_w: usize) -> Vec<(Option<usize>, Line<'static>)> {
@@ -712,15 +751,20 @@ impl App {
             lines.push((None, Line::default()));
         }
         if matched == 0 {
+            let empty_msg = if !self.search.value().trim().is_empty() {
+                format!(
+                    "No messages matching {:?} (press Esc to clear filter).",
+                    self.search.value().trim()
+                )
+            } else {
+                format!(
+                    "Listening on {} (no messages yet). Click a pane or type `/to <pane> <msg>`.",
+                    self.log_path.display()
+                )
+            };
             lines.push((
                 None,
-                Line::from(Span::styled(
-                    format!(
-                        "Listening on {} (no messages yet). Click a pane or type `/to <pane> <msg>`.",
-                        self.log_path.display()
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                )),
+                Line::from(Span::styled(empty_msg, Style::default().fg(Color::DarkGray))),
             ));
         }
         lines
@@ -739,6 +783,17 @@ impl App {
         if raw == "/all" {
             self.list_state.select(Some(0));
             self.follow_tail = true;
+            return;
+        }
+        if let Some(q) = raw.strip_prefix("/find ").or_else(|| raw.strip_prefix("/search ")) {
+            self.search = Input::from(q.trim());
+            self.search_open = true;
+            self.follow_tail = true;
+            return;
+        }
+        if raw == "/find" || raw == "/search" {
+            self.search_open = true;
+            self.focus = Focus::Search;
             return;
         }
         let (target, msg) = if let Some(rest) = raw.strip_prefix("/to ") {
@@ -806,6 +861,15 @@ impl App {
                     self.set_status("Refreshed");
                     return false;
                 }
+                KeyCode::Char('f') => {
+                    self.search_open = true;
+                    self.focus = Focus::Search;
+                    return false;
+                }
+                KeyCode::Char('b') => {
+                    self.toggle_sidebar();
+                    return false;
+                }
                 KeyCode::Char('e') => {
                     self.expand_all = !self.expand_all;
                     self.expanded.clear();
@@ -821,10 +885,13 @@ impl App {
         }
         match key.code {
             KeyCode::Tab => {
-                self.focus = if self.focus == Focus::Composer {
-                    Focus::Channels
-                } else {
-                    Focus::Composer
+                self.focus = match self.focus {
+                    Focus::Composer if self.sidebar_open => Focus::Channels,
+                    Focus::Composer if self.search_open => Focus::Search,
+                    Focus::Channels if self.search_open => Focus::Search,
+                    Focus::Channels => Focus::Composer,
+                    Focus::Search => Focus::Composer,
+                    _ => Focus::Composer,
                 };
             }
             KeyCode::PageUp => {
@@ -834,8 +901,28 @@ impl App {
             KeyCode::PageDown => {
                 self.scroll = self.scroll.saturating_add(10);
             }
+            _ if self.focus == Focus::Search => match key.code {
+                KeyCode::Esc => {
+                    self.search.reset();
+                    self.search_open = false;
+                    self.focus = Focus::Composer;
+                    self.follow_tail = true;
+                }
+                KeyCode::Enter => {
+                    self.focus = Focus::Composer;
+                    self.follow_tail = true;
+                }
+                _ => {
+                    self.search.handle_event(&Event::Key(key));
+                    self.follow_tail = true;
+                }
+            },
             _ if self.focus == Focus::Channels => match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return true,
+                KeyCode::Char('/') => {
+                    self.search_open = true;
+                    self.focus = Focus::Search;
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     let i = self.list_state.selected().unwrap_or(0).saturating_sub(1);
                     self.list_state.select(Some(i));
@@ -853,6 +940,11 @@ impl App {
                 _ => {}
             },
             _ => match key.code {
+                KeyCode::Esc if self.search_open => {
+                    self.search.reset();
+                    self.search_open = false;
+                    self.follow_tail = true;
+                }
                 KeyCode::Enter => self.submit_input(),
                 _ => {
                     self.input.handle_event(&Event::Key(key));
@@ -873,12 +965,19 @@ impl App {
                 self.scroll = self.scroll.saturating_add(3);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if inside(self.sidebar_area) && row > self.sidebar_area.y {
+                if inside(self.sidebar_toggle_area)
+                    || (!self.sidebar_open && inside(self.sidebar_area))
+                {
+                    self.toggle_sidebar();
+                } else if self.sidebar_open && inside(self.sidebar_area) && row > self.sidebar_area.y
+                {
                     let idx = (row - self.sidebar_area.y - 1) as usize;
                     if idx < self.channel_ids.len() {
                         self.list_state.select(Some(idx));
                         self.follow_tail = true;
                     }
+                } else if self.search_open && inside(self.search_area) {
+                    self.focus = Focus::Search;
                 } else if inside(self.log_area)
                     && row > self.log_area.y
                     && row + 1 < self.log_area.y + self.log_area.height
@@ -907,89 +1006,168 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(1)])
             .split(frame.area());
+        let side_w = if self.sidebar_open { 30 } else { 4 };
         let body = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(30), Constraint::Min(20)])
+            .constraints([Constraint::Length(side_w), Constraint::Min(20)])
             .split(root[0]);
-        let right = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(3)])
-            .split(body[1]);
+        let right = if self.search_open {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(3)])
+                .split(body[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(0), Constraint::Min(3), Constraint::Length(3)])
+                .split(body[1])
+        };
 
         self.sidebar_area = body[0];
-        self.log_area = right[0];
-        self.composer_area = right[1];
+        self.search_area = right[0];
+        self.log_area = right[1];
+        self.composer_area = right[2];
+        // Clickable `<<` / `>>` toggle target at bottom-right of sidebar
+        let toggle_w = 5u16.min(body[0].width);
+        self.sidebar_toggle_area = Rect::new(
+            body[0].x + body[0].width.saturating_sub(toggle_w),
+            body[0].y + body[0].height.saturating_sub(1),
+            toggle_w,
+            1,
+        );
 
-        // Sidebar channel list
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for r in &self.records {
-            if !r.from_pane.is_empty() {
-                *counts.entry(&r.from_pane).or_default() += 1;
+        // Sidebar channel list (collapsible to a slim rail with `>>`)
+        if self.sidebar_open {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for r in &self.records {
+                if !r.from_pane.is_empty() {
+                    *counts.entry(&r.from_pane).or_default() += 1;
+                }
+                if !r.to_pane.is_empty() {
+                    *counts.entry(&r.to_pane).or_default() += 1;
+                }
             }
-            if !r.to_pane.is_empty() {
-                *counts.entry(&r.to_pane).or_default() += 1;
-            }
-        }
-        let items: Vec<ListItem> = self
-            .channel_ids
-            .iter()
-            .map(|cid| {
-                if cid == "#all" {
-                    return ListItem::new(Line::from(Span::styled(
-                        format!("# all ({})", self.records.len()),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )));
-                }
-                let agent = self.agents.iter().find(|a| &a.pane_id == cid);
-                let (icon, ic_col) = status_icon(agent.map(|a| a.status.as_str()).unwrap_or(""));
-                let fam = self.agent_families.get(cid).map(String::as_str).unwrap_or("other");
-                let name = self.agent_names.get(cid).map(String::as_str).unwrap_or(cid);
-                let proj = self.agent_projects.get(cid).map(String::as_str).unwrap_or(cid);
-                let n = counts.get(cid.as_str()).copied().unwrap_or(0);
-                let mut spans = vec![
-                    Span::styled(format!("{icon} "), Style::default().fg(ic_col)),
-                    Span::raw(format!("{} ", avatar(cid, fam))),
-                    Span::styled(
-                        name.to_string(),
-                        Style::default()
-                            .fg(project_color(proj))
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                if n > 0 {
-                    spans.push(Span::styled(
-                        format!(" ({n})"),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                if name != cid {
-                    spans.push(Span::styled(
-                        format!(" {cid}"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
-                ListItem::new(Line::from(spans))
-            })
-            .collect();
+            let items: Vec<ListItem> = self
+                .channel_ids
+                .iter()
+                .map(|cid| {
+                    if cid == "#all" {
+                        return ListItem::new(Line::from(Span::styled(
+                            format!("# all ({})", self.records.len()),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        )));
+                    }
+                    let agent = self.agents.iter().find(|a| &a.pane_id == cid);
+                    let (icon, ic_col) = status_icon(agent.map(|a| a.status.as_str()).unwrap_or(""));
+                    let fam = self.agent_families.get(cid).map(String::as_str).unwrap_or("other");
+                    let name = self.agent_names.get(cid).map(String::as_str).unwrap_or(cid);
+                    let proj = self.agent_projects.get(cid).map(String::as_str).unwrap_or(cid);
+                    let n = counts.get(cid.as_str()).copied().unwrap_or(0);
+                    let mut spans = vec![
+                        Span::styled(format!("{icon} "), Style::default().fg(ic_col)),
+                        Span::raw(format!("{} ", avatar(cid, fam))),
+                        Span::styled(
+                            name.to_string(),
+                            Style::default()
+                                .fg(project_color(proj))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if n > 0 {
+                        spans.push(Span::styled(
+                            format!(" ({n})"),
+                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    if name != cid {
+                        spans.push(Span::styled(
+                            format!(" {cid}"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
 
-        let sidebar_border = if self.focus == Focus::Channels {
-            Style::default().fg(Color::Cyan)
+            let sidebar_border = if self.focus == Focus::Channels {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .title(" CHANNELS ")
+                        .title_bottom(
+                            Line::from(Span::styled(" << ", Style::default().fg(Color::Cyan)))
+                                .right_aligned(),
+                        )
+                        .borders(Borders::ALL)
+                        .border_style(sidebar_border),
+                )
+                .highlight_style(Style::default().bg(Color::Rgb(45, 50, 65)));
+            frame.render_stateful_widget(list, body[0], &mut self.list_state);
         } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let list = List::new(items)
+            let rail = Paragraph::new(Line::from(Span::styled(
+                format!("{}", self.records.len()),
+                Style::default().fg(Color::DarkGray),
+            )))
             .block(
                 Block::default()
-                    .title(" CHANNELS ")
+                    .title_bottom(Line::from(Span::styled(" >> ", Style::default().fg(Color::Cyan))))
                     .borders(Borders::ALL)
-                    .border_style(sidebar_border),
-            )
-            .highlight_style(Style::default().bg(Color::Rgb(45, 50, 65)));
-        frame.render_stateful_widget(list, body[0], &mut self.list_state);
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            );
+            frame.render_widget(rail, body[0]);
+        }
+
+        // Optional search / filter bar
+        if self.search_open {
+            let q = self.search.value().trim();
+            let shown = self.records.iter().filter(|r| self.matches_channel(r)).count();
+            let search_title = if q.is_empty() {
+                " Filter (Esc to clear) ".to_string()
+            } else {
+                format!(" Filter ({shown}/{}) — Esc to clear ", self.records.len())
+            };
+            let sw = right[0].width.saturating_sub(2) as usize;
+            let s_scroll = self.search.visual_scroll(sw);
+            let s_text = if self.search.value().is_empty() {
+                Line::from(Span::styled(
+                    "Type text, agent name, or pane ID to filter...",
+                    Style::default().fg(Color::DarkGray),
+                ))
+            } else {
+                Line::from(Span::raw(self.search.value()))
+            };
+            let s_border = if self.focus == Focus::Search {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            frame.render_widget(
+                Paragraph::new(s_text)
+                    .scroll((0, s_scroll as u16))
+                    .block(
+                        Block::default()
+                            .title(search_title)
+                            .borders(Borders::ALL)
+                            .border_style(s_border),
+                    ),
+                right[0],
+            );
+            if self.focus == Focus::Search {
+                let cx = self.search.visual_cursor().saturating_sub(s_scroll) as u16;
+                frame.set_cursor_position((
+                    right[0].x + 1 + cx.min(right[0].width.saturating_sub(3)),
+                    right[0].y + 1,
+                ));
+            }
+        }
 
         // Main log (pre-wrapped to inner_w so collapse thresholds & click hit-testing are exact)
-        let inner_w = right[0].width.saturating_sub(2).max(1) as usize;
-        let inner_h = right[0].height.saturating_sub(2).max(1) as usize;
+        let inner_w = right[1].width.saturating_sub(2).max(1) as usize;
+        let inner_h = right[1].height.saturating_sub(2).max(1) as usize;
         let tagged = self.build_log_lines(inner_w);
         self.row_to_record.clear();
         let mut log_lines = Vec::with_capacity(tagged.len());
@@ -1005,15 +1183,21 @@ impl App {
         }
         let ch = self.current_channel();
         let scroll_badge = if self.follow_tail { "" } else { " [scrolled]" };
+        let filter_badge = if self.search.value().trim().is_empty() {
+            String::new()
+        } else {
+            format!(" [filter: {:?}]", self.search.value().trim())
+        };
         let topic = if ch == "#all" {
             format!(
-                " #all — {}{} ",
+                " #all — {}{}{} ",
                 if self.demo { "demo" } else { "peer-chat.jsonl" },
+                filter_badge,
                 scroll_badge
             )
         } else {
             let nm = self.agent_names.get(ch).map(String::as_str).unwrap_or(ch);
-            format!(" {nm} ({ch}){scroll_badge} ")
+            format!(" {nm} ({ch}){filter_badge}{scroll_badge} ")
         };
         let log_widget = Paragraph::new(log_lines)
             .scroll((self.scroll.min(u16::MAX as usize) as u16, 0))
@@ -1023,23 +1207,23 @@ impl App {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::DarkGray)),
             );
-        frame.render_widget(log_widget, right[0]);
+        frame.render_widget(log_widget, right[1]);
         if max_scroll > 0 {
             let mut sb_state = ScrollbarState::new(max_scroll).position(self.scroll);
             frame.render_stateful_widget(
                 Scrollbar::new(ScrollbarOrientation::VerticalRight),
-                right[0],
+                right[1],
                 &mut sb_state,
             );
         }
 
         // Composer (backed by tui-input: word jumps, Ctrl+U/W/K/A/E, horizontal scroll)
-        let comp_w = right[1].width.saturating_sub(2) as usize;
+        let comp_w = right[2].width.saturating_sub(2) as usize;
         let input_scroll = self.input.visual_scroll(comp_w);
         let placeholder = if ch == "#all" {
-            "Select a pane or type `/to <pane> <message>`"
+            "Select a pane or type `/to <pane> <message>` (or `^F` to search)"
         } else {
-            "Message selected pane (or `/to <pane> <msg>`, `/all`)"
+            "Message selected pane (or `/to <pane> <msg>`, `/all`, `^F` search)"
         };
         let composer_text = if self.input.value().is_empty() {
             Line::from(Span::styled(placeholder, Style::default().fg(Color::DarkGray)))
@@ -1058,12 +1242,12 @@ impl App {
                     .borders(Borders::ALL)
                     .border_style(comp_border),
             );
-        frame.render_widget(composer, right[1]);
+        frame.render_widget(composer, right[2]);
         if self.focus == Focus::Composer {
             let cx = self.input.visual_cursor().saturating_sub(input_scroll) as u16;
             frame.set_cursor_position((
-                right[1].x + 1 + cx.min(right[1].width.saturating_sub(3)),
-                right[1].y + 1,
+                right[2].x + 1 + cx.min(right[2].width.saturating_sub(3)),
+                right[2].y + 1,
             ));
         }
 
@@ -1074,7 +1258,7 @@ impl App {
             Line::from(Span::styled(format!(" {msg}"), Style::default().fg(Color::Yellow)))
         } else {
             Line::from(Span::styled(
-                " ^Q Quit  ^R Refresh  ^E Expand/Collapse all  Tab Focus  Wheel/PgUp Scroll  Click msg/channel",
+                " ^Q Quit  ^F Search  ^B Sidebar  ^E Expand/Collapse  ^R Refresh  Tab Focus  Wheel/PgUp Scroll",
                 Style::default().fg(Color::DarkGray),
             ))
         };
@@ -1144,5 +1328,26 @@ mod tests {
         assert!(joined.contains("zero <think> touch"), "got: {joined}");
         assert!(joined.contains("bold"));
         assert!(joined.contains("code"));
+    }
+
+    #[test]
+    fn search_filter_and_sidebar_toggle() {
+        let mut app = App::new(PathBuf::from("/tmp/nonexistent.jsonl"), true);
+        assert_eq!(app.records.len(), 2);
+        app.search = Input::from("seed-43");
+        let matched: Vec<_> = app.records.iter().filter(|r| app.matches_channel(r)).collect();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].from_pane, "w41:p3Z");
+
+        app.search = Input::from("reviewer");
+        let matched: Vec<_> = app.records.iter().filter(|r| app.matches_channel(r)).collect();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].from_pane, "w76:p1");
+
+        assert!(app.sidebar_open);
+        app.focus = Focus::Channels;
+        app.toggle_sidebar();
+        assert!(!app.sidebar_open);
+        assert!(app.focus == Focus::Composer);
     }
 }
