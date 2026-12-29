@@ -2,6 +2,7 @@
 name = "herdr-chat"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Safer peer messaging wrapper and IRC/Matrix-style ratatui viewer for Herdr panes"
 license = "MIT"
 

@@ -1,4 +1,6 @@
 /target
 /bin
+/slop
+.review_*.md
 *.swp
 .DS_Store

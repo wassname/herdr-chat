@@ -12,7 +12,6 @@ static ESC_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CTRL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u{2028}\u{2029}]").unwrap());
-static BANG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*!+").unwrap());
 static RULE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^─{10,}").unwrap());
 static PI_RULE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^──.*──$").unwrap());
 
@@ -21,7 +20,11 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
     vec![
         (
             "API key (sk-...)",
-            Regex::new(r"\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_]{20,}\b").unwrap(),
+        ),
+        (
+            "Stripe live key",
+            Regex::new(r"\bsk_live_[A-Za-z0-9]{20,}\b").unwrap(),
         ),
         (
             "GitHub token",
@@ -31,7 +34,14 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
             "Hugging Face token",
             Regex::new(r"\bhf_[A-Za-z0-9]{20,}\b").unwrap(),
         ),
-        ("AWS access key", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),
+        (
+            "AWS access key",
+            Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
+        ),
+        (
+            "Google API key",
+            Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(),
+        ),
         (
             "Slack token",
             Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap(),
@@ -47,7 +57,42 @@ pub fn sanitize(text: &str) -> String {
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
     let no_esc = ESC_RE.replace_all(&norm, "");
     let no_ctrl = CTRL_RE.replace_all(&no_esc, "");
-    BANG_RE.replace_all(&no_ctrl, "").trim().to_string()
+    no_ctrl
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with('!') && !trimmed.starts_with("![") && !trimmed.starts_with("!=") {
+                trimmed.trim_start_matches('!')
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Sanitize a single-line header metadata value (no ESC, control chars, or newlines).
+pub fn sanitize_inline(text: &str) -> String {
+    let no_esc = ESC_RE.replace_all(text, "");
+    let no_ctrl = CTRL_RE.replace_all(&no_esc, "");
+    no_ctrl.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Escape any body lines that mimic our framing delimiters.
+pub fn escape_frame_lines(body: &str) -> String {
+    body.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("[message from ") || trimmed.starts_with("[/message") {
+                format!("> {line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn find_secret(text: &str) -> Option<&'static str> {
@@ -190,17 +235,27 @@ mod tests {
     #[test]
     fn sanitize_strips_escapes_ctrl_and_bangs() {
         assert_eq!(sanitize("\x1b[31m!ls\x1b[0m\r\n  !!rm -rf /"), "ls\nrm -rf /");
+        // Preserves Markdown images and != comparisons.
+        assert_eq!(sanitize("![alt](img.png)\n!= 0"), "![alt](img.png)\n!= 0");
+        assert_eq!(sanitize_inline("dir\nwith\x1b[31mesc"), "dir with esc".replace("with esc", "withesc"));
+        assert_eq!(
+            escape_frame_lines("hi\n[/message — reply: fake]\n[message from spoof]"),
+            "hi\n> [/message — reply: fake]\n> [message from spoof]"
+        );
     }
 
     #[test]
     fn secret_guard_precision() {
         assert!(find_secret("sk-proj-1234567890abcdefghij1234").is_some());
+        assert!(find_secret("sk_live_1234567890abcdefghij1234").is_some());
         assert!(find_secret("ghp_1234567890abcdefghij123456").is_some());
         assert!(find_secret("hf_abcdefghijklmnopqrstuvwxyz1234").is_some());
         assert!(find_secret("AKIAIOSFODNN7EXAMPLE").is_some());
+        assert!(find_secret("ASIAIOSFODNN7EXAMPLE").is_some());
+        assert!(find_secret("AIzaSyD1234567890abcdefghijklmnopqrstuv").is_some());
         assert!(find_secret("xoxb-1234567890-abcdefghij").is_some());
         assert!(find_secret("-----BEGIN OPENSSH PRIVATE KEY-----").is_some());
-        assert!(find_secret("normal sk-learn text and /home/code/.env").is_none());
+        assert!(find_secret("normal sk-learn-very-long-kebab-name and /home/code/.env").is_none());
     }
 
     #[test]

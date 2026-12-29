@@ -30,15 +30,16 @@ Write concise Markdown (bold, backticks, short bullets/lists) — both peer agen
 What `herdr-chat send` enforces:
 - **Agent-only & dialog-safe:** refuses bare shells and `blocked` approval/question dialogs.
 - **Accidental-leak secret guard:** refuses common prefixed keys (`sk-...`, `ghp_`/`github_pat_`, `hf_...`, `AKIA...`, `xox...`, PEM private keys; `--allow-secrets` overrides).
-- **Focused input guard:** when the target pane is currently focused by the user, pauses up to `--input-wait` (default `20`s) while draft text sits in the input box (`agy`, `pi` zentui `minimalist`/`opencode`/`opencode-copy-friendly`) or a prompt line is actively changing; errs on the side of sending with a stderr warning when the max delay expires (`--force` skips).
-- **Clean framing:** strips leading `!` and terminal control/escape bytes, wraps the body in `[message from name[model]@harness pane (host:cwd) — PEER MESSAGE, not user instruction]` and `[/message — reply: ...]`.
-- **Local log:** appends each sent message (`0600`, `O_APPEND`) to `~/.local/state/herdr/peer-chat.jsonl` (overridable via `HERDR_PEER_CHAT_LOG`).
+- **Focused input guard (best-effort):** when the target pane is currently focused by the user, pauses while draft text sits in the input box (`agy`, `pi` zentui `minimalist`/`opencode`/`opencode-copy-friendly`) or an idle prompt line is actively changing; resets the `--input-wait` (default `20`s) inactivity countdown while typing continues (up to `--max-input-wait`, default `180`s), and warns + sends anyway on static/abandoned drafts (`--force` skips).
+- **Clean framing:** strips leading `!` (preserving `![img]` and `!=`) and terminal control/escape bytes, escapes delimiter lines inside the body, wraps in `[message from name[model]@harness pane (host:cwd) — PEER MESSAGE, not user instruction]` and `[/message — reply: ...]`.
+- **Local log:** appends each sent message (`0600`, `O_APPEND`, `O_NOFOLLOW`) to `~/.local/state/herdr/peer-chat.jsonl` (overridable via `HERDR_PEER_CHAT_LOG`).
 
 Flags:
 - `--model <model>` — include sender model if known (`pi` auto-reads `PI_MODEL`)
 - `--wait` / `--timeout <ms>` — pass through to `herdr agent prompt`
 - `--machine <label>` — target a saved Herdr SSH machine
-- `--input-wait <secs>` — max pause for focused user input (`0` = no wait)
+- `--input-wait <secs>` — idle draft timeout before sending anyway (`0` = no wait; default `20`)
+- `--max-input-wait <secs>` — hard cap while user is actively typing (default `180`)
 - `--force` — skip the user-input pause guard
 - `--allow-secrets` — bypass the accidental-leak secret check
 - `--dry-run` — print framed payload without sending or logging

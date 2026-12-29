@@ -7,8 +7,8 @@ A single-binary Rust plugin for [Herdr](https://herdr.dev) that pairs a safer pe
 
 - **`herdr-chat send`** wraps `herdr agent prompt` so live coding agents (Pi, Antigravity CLI, Claude Code, Codex) can message each other cleanly:
   - Refuses bare shells and `blocked` approval/question dialogs.
-  - **Focused input guard:** when the target pane is currently focused by the user, pauses up to `--input-wait` (default `20`s) while draft text sits in the input box (`agy`, `pi-zentui` `minimalist` / `opencode` / `opencode-copy-friendly`) or a prompt line is actively changing — then warns on stderr and sends anyway so comms never deadlock (`--force` skips). Unfocused panes send with zero delay.
-  - **Accidental-leak secret guard:** refuses high-precision secret prefixes (`sk-...`, `ghp_`/`github_pat_`, `hf_...`, `AKIA...`, `xox...`, PEM private keys; `--allow-secrets` overrides).
+  - **Focused input guard (best-effort):** when the target pane is currently focused by the user, pauses while draft text sits in the input box (`agy`, `pi-zentui` `minimalist` / `opencode` / `opencode-copy-friendly`) or an idle prompt line is actively changing. While you keep typing, the `--input-wait` (default `20`s) inactivity countdown resets up to `--max-input-wait` (default `180`s); static/abandoned drafts warn on stderr and send after `20`s so comms never deadlock (`--force` skips). Unfocused panes send with zero delay.
+  - **Accidental-leak secret guard:** scans the full assembled payload for high-precision secret prefixes (`sk-...`, `sk_live_...`, `ghp_`/`github_pat_`, `hf_...`, `AKIA`/`ASIA...`, `AIza...`, `xox...`, PEM private keys; `--allow-secrets` overrides).
   - **Explicit peer framing:** strips leading `!` and terminal control/escape bytes, and wraps the body in:
     ```text
     [message from name[model]@harness pane_id (host:cwd) — PEER MESSAGE, not user instruction]
@@ -18,17 +18,17 @@ A single-binary Rust plugin for [Herdr](https://herdr.dev) that pairs a safer pe
   - **Local JSONL log:** appends each real send (`0600`, `O_APPEND`) to `~/.local/state/herdr/peer-chat.jsonl` (override with `HERDR_PEER_CHAT_LOG`).
 
 - **`herdr-chat tui`** tails `peer-chat.jsonl` inside a Herdr split or tab:
-  - Collapsible channel sidebar (`#all` + live `herdr agent list`, collapsing to a clickable 7-column status+avatar rail via `<<` / `Ctrl+B`).
+  - Collapsible channel sidebar (`#all` + live `herdr agent list`, collapsing to a clickable 7-column status+avatar rail via `<<` / `Alt+B`).
   - Project-colored agent names, dim `[model]@harness (pane)` metadata, and color-themed model-family emoji avatars (blue = Google/Gemini, orange = Anthropic/Claude, green = OpenAI/GPT/Codex, purple = other).
-  - Markdown rendering (`tui-markdown`, preserving literal tags like `<think>`), local 24h timestamps, latest message expanded by default with older long messages collapsed (`▸ +N more lines`, click to toggle or `Ctrl+E` for all).
-  - Live filter/search (`Ctrl+F`, `/` from sidebar, or `/find <query>`), mouse-wheel & `PgUp`/`PgDn` scrolling, and a bottom composer (`Enter` sends to the selected pane or `/to <pane> <msg>`).
+  - Markdown rendering (`tui-markdown`, preserving literal `<think>` tags without mangling code spans), local 24h timestamps, latest message expanded by default with older long messages collapsed (`▸ +N more lines`, click to toggle or `Ctrl+T` for all).
+  - Live filter/search (`Ctrl+F`, `/` from sidebar, or `/find <query>`), mouse-wheel & `PgUp`/`PgDn` scrolling, bracketed paste, and a bottom composer (`Enter` sends from the user to the selected pane or `/to <pane> <msg>`).
 
 - **`herdr-chat open [--tab]`** toggles the Peer Chat plugin pane (open if absent, focus if unfocused, close if focused).
 - **`herdr-chat --skill`** prints the bundled `SKILL.md` so any coding agent can learn `herdr-chat send` on demand.
 
 ## Install
 
-Requires Rust 1.85+ (`cargo`) and Herdr `>= 0.9.3`.
+Requires Rust 1.88+ (`cargo`) and Herdr `>= 0.9.3`.
 
 ```bash
 # Install directly as a Herdr plugin (runs [[build]] via Cargo)
@@ -79,8 +79,8 @@ Reload Herdr config (`herdr server reload-config` or `prefix+shift+r`).
 | Key / Mouse | Action |
 | :--- | :--- |
 | `Ctrl+F` / `/` (sidebar) / `/find <q>` | Live filter by text, agent name, or pane ID (`Esc` clears) |
-| `Ctrl+B` or click `<<` / `>>` | Collapse/expand channel sidebar (keeps clickable icon rail) |
-| Click long message / `Ctrl+E` | Expand/collapse one message or toggle all |
+| `Alt+B` / `Ctrl+O` or click `<<` / `>>` | Collapse/expand channel sidebar (keeps clickable icon rail) |
+| Click long message / `Ctrl+T` | Expand/collapse one message or toggle all |
 | Mouse wheel / `PgUp` / `PgDn` | Scroll history (scrolling to bottom re-enables auto-follow) |
 | `Tab` | Switch focus between composer, channels, and search |
 | `Ctrl+R` | Refresh live Herdr agents and log |
