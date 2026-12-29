@@ -470,8 +470,9 @@ struct App {
     send_rx: mpsc::Receiver<(String, Result<(), String>)>,
 }
 
-fn wrap_line(line: Line<'static>, max_w: usize) -> Vec<Line<'static>> {
-    let max_w = max_w.max(4);
+fn wrap_line(line: Line<'static>, max_w: usize, cont_indent: &str) -> Vec<Line<'static>> {
+    let cont_w = cont_indent.width();
+    let max_w = max_w.max(cont_w + 4);
     let total_w: usize = line.spans.iter().map(|s| s.content.width()).sum();
     if total_w <= max_w {
         return vec![line];
@@ -479,6 +480,15 @@ fn wrap_line(line: Line<'static>, max_w: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut cur: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
+    let flush = |out: &mut Vec<Line<'static>>, cur: &mut Vec<Span<'static>>, cur_w: &mut usize| {
+        out.push(Line::from(std::mem::take(cur)));
+        if !cont_indent.is_empty() {
+            cur.push(Span::raw(cont_indent.to_string()));
+            *cur_w = cont_w;
+        } else {
+            *cur_w = 0;
+        }
+    };
     for span in line.spans {
         let style = span.style;
         let mut word = String::new();
@@ -487,26 +497,23 @@ fn wrap_line(line: Line<'static>, max_w: usize) -> Vec<Line<'static>> {
             if ch.is_whitespace() {
                 if !word.is_empty() {
                     let ww = word.width();
-                    if cur_w > 0 && cur_w + ww > max_w {
-                        out.push(Line::from(std::mem::take(&mut cur)));
-                        cur_w = 0;
+                    if cur_w > cont_w && cur_w + ww > max_w {
+                        flush(&mut out, &mut cur, &mut cur_w);
                     }
                     cur.push(Span::styled(std::mem::take(&mut word), style));
                     cur_w += ww;
                 }
                 if cur_w + cw > max_w {
-                    out.push(Line::from(std::mem::take(&mut cur)));
-                    cur_w = 0;
-                } else {
+                    flush(&mut out, &mut cur, &mut cur_w);
+                } else if cur_w > cont_w || out.is_empty() {
                     cur.push(Span::styled(ch.to_string(), style));
                     cur_w += cw;
                 }
             } else {
                 word.push(ch);
-                if word.width() >= max_w {
-                    if cur_w > 0 {
-                        out.push(Line::from(std::mem::take(&mut cur)));
-                        cur_w = 0;
+                if word.width() >= max_w - cont_w {
+                    if cur_w > cont_w {
+                        flush(&mut out, &mut cur, &mut cur_w);
                     }
                     let ww = word.width();
                     cur.push(Span::styled(std::mem::take(&mut word), style));
@@ -516,15 +523,14 @@ fn wrap_line(line: Line<'static>, max_w: usize) -> Vec<Line<'static>> {
         }
         if !word.is_empty() {
             let ww = word.width();
-            if cur_w > 0 && cur_w + ww > max_w {
-                out.push(Line::from(std::mem::take(&mut cur)));
-                cur_w = 0;
+            if cur_w > cont_w && cur_w + ww > max_w {
+                flush(&mut out, &mut cur, &mut cur_w);
             }
             cur.push(Span::styled(word, style));
             cur_w += ww;
         }
     }
-    if !cur.is_empty() {
+    if cur_w > cont_w || (out.is_empty() && !cur.is_empty()) {
         out.push(Line::from(cur));
     }
     if out.is_empty() {
@@ -848,7 +854,7 @@ impl App {
                 .or_insert_with(|| {
                     render_markdown(&body_ref, "  ")
                         .into_iter()
-                        .flat_map(|l| wrap_line(l, inner_w))
+                        .flat_map(|l| wrap_line(l, inner_w, "  "))
                         .collect()
                 })
                 .clone();
@@ -861,7 +867,7 @@ impl App {
                 .unwrap_or(default_expanded);
             let owner = collapsible.then_some(idx);
 
-            for hl in wrap_line(Line::from(hdr), inner_w) {
+            for hl in wrap_line(Line::from(hdr), inner_w, "") {
                 lines.push((owner, hl));
             }
             if collapsible && !is_expanded {

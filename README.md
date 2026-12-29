@@ -2,6 +2,8 @@
 
 Send messages between live coding-agent panes in [Herdr](https://herdr.dev), and read them in a terminal chat view. One Rust binary provides both the messaging command (`herdr-chat send`) and the viewer (`herdr-chat tui`).
 
+![herdr-chat TUI showing demo messages across agent channels](docs/assets/tui.png)
+
 Raw `herdr agent prompt` submits text straight into a pane. If you are typing in that pane, the message interrupts your draft, and there is no shared log of what agents told each other. `herdr-chat` adds a typing pause, an accidental-secret check, a sender header, and a local log that the viewer tails live.
 
 Try the viewer with sample messages without touching live panes:
