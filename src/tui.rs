@@ -634,12 +634,15 @@ impl App {
         const COLLAPSE_AT: usize = 6;
         const PREVIEW_ROWS: usize = 4;
         let mut lines: Vec<(Option<usize>, Line<'static>)> = Vec::new();
-        let mut matched = 0usize;
-        for (idx, rec) in self.records.iter().enumerate() {
-            if !self.matches_channel(rec) {
-                continue;
-            }
-            matched += 1;
+        let matching: Vec<(usize, &ChatRecord)> = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, rec)| self.matches_channel(rec))
+            .collect();
+        let last_match_idx = matching.last().map(|(i, _)| *i);
+        let matched = matching.len();
+        for (idx, rec) in matching {
             let ts = rec.ts.get(11..19).unwrap_or("??:??:??");
             let from_pane = if rec.from_pane.is_empty() { "?" } else { &rec.from_pane };
             let to_pane = if !rec.to_pane.is_empty() {
@@ -716,7 +719,8 @@ impl App {
                 .flat_map(|l| wrap_line(l, inner_w))
                 .collect();
             let collapsible = wrapped_body.len() > COLLAPSE_AT;
-            let is_expanded = self.expand_all || self.expanded.contains(&idx);
+            let default_expanded = self.expand_all || Some(idx) == last_match_idx;
+            let is_expanded = default_expanded ^ self.expanded.contains(&idx);
             let owner = collapsible.then_some(idx);
 
             for hl in wrap_line(Line::from(hdr), inner_w) {
@@ -984,11 +988,7 @@ impl App {
                 {
                     let visual_row = self.scroll + (row - self.log_area.y - 1) as usize;
                     if let Some(Some(rec_idx)) = self.row_to_record.get(visual_row).copied() {
-                        if self.expand_all {
-                            // Leaving expand-all mode: collapse just this message.
-                            self.expand_all = false;
-                            self.expanded = (0..self.records.len()).filter(|&i| i != rec_idx).collect();
-                        } else if !self.expanded.remove(&rec_idx) {
+                        if !self.expanded.remove(&rec_idx) {
                             self.expanded.insert(rec_idx);
                         }
                         self.follow_tail = false;
