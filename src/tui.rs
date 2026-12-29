@@ -1,0 +1,982 @@
+use crate::md::render_markdown;
+use crate::send::{ChatRecord, default_log_path};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use jiff::Timestamp;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
+
+const PALETTE: &[Color] = &[
+    Color::Cyan,
+    Color::Green,
+    Color::Yellow,
+    Color::Magenta,
+    Color::LightBlue,
+    Color::LightCyan,
+    Color::LightGreen,
+    Color::Rgb(255, 165, 0),
+];
+
+const GOOGLE_AVATARS: &[&str] = &["💎", "💠", "🫧", "🧊", "🌊", "🌀", "🐋", "🧿"];
+const ANTHROPIC_AVATARS: &[&str] = &["🦊", "🧡", "🍁", "🍂", "🎃", "🦁", "🐅", "🍯"];
+const OPENAI_AVATARS: &[&str] = &["🐢", "🍀", "🌿", "🦖", "🐸", "🦎", "🌵", "🦜"];
+const OTHER_AVATARS: &[&str] = &["🔮", "🍇", "👾", "🦄", "🐙", "🪐", "🦋", "🪻"];
+
+fn fnv1a(s: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h as usize
+}
+
+fn model_family(model: &str, harness: &str) -> &'static str {
+    let m = model.to_lowercase();
+    let h = harness.to_lowercase();
+    if ["gemini", "gemma", "neon", "helium", "carbon", "hydrogen"]
+        .iter()
+        .any(|k| m.contains(k))
+        || (m.is_empty() && (h == "agy" || h == "gemini"))
+    {
+        return "google";
+    }
+    if ["claude", "opus", "sonnet", "haiku", "anthropic"]
+        .iter()
+        .any(|k| m.contains(k))
+        || (m.is_empty() && h == "claude")
+    {
+        return "anthropic";
+    }
+    if ["gpt", "codex", "openai", "astra", "sol", "o1", "o3", "o4"]
+        .iter()
+        .any(|k| m.contains(k))
+        || (m.is_empty() && h == "codex")
+    {
+        return "openai";
+    }
+    "other"
+}
+
+fn avatar(pane_id: &str, family: &str) -> &'static str {
+    let pool = match family {
+        "google" => GOOGLE_AVATARS,
+        "anthropic" => ANTHROPIC_AVATARS,
+        "openai" => OPENAI_AVATARS,
+        _ => OTHER_AVATARS,
+    };
+    pool[fnv1a(pane_id) % pool.len()]
+}
+
+fn project_color(project: &str) -> Color {
+    PALETTE[fnv1a(if project.is_empty() { "?" } else { project }) % PALETTE.len()]
+}
+
+fn status_icon(status: &str) -> (&'static str, Color) {
+    match status {
+        "idle" => ("●", Color::Green),
+        "done" => ("●", Color::Cyan),
+        "working" => ("◐", Color::Yellow),
+        "blocked" => ("▲", Color::Red),
+        _ => ("○", Color::White),
+    }
+}
+
+fn basename(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Return (display_name, dim_meta, model, harness, project).
+fn parse_sender(rec: &ChatRecord) -> (String, String, String, String, String) {
+    let pane = if rec.from_pane.is_empty() { "?" } else { &rec.from_pane };
+    let raw = rec.from_sender.as_str();
+    let mut project = String::new();
+    if let Some(pos) = raw.rfind('(')
+        && raw.ends_with(')')
+    {
+        let inside = &raw[pos + 1..raw.len() - 1];
+        let cwd = inside.split_once(':').map(|(_, c)| c).unwrap_or(inside);
+        project = basename(cwd);
+    }
+    let who = raw.split(' ').next().unwrap_or("");
+    if who.is_empty() {
+        return (pane.to_string(), String::new(), String::new(), String::new(), project);
+    }
+    if who.contains('@') && !who.contains(':') {
+        let (left, harness) = who.rsplit_once('@').unwrap();
+        if let Some(inner) = left.strip_suffix(']')
+            && let Some((name, model)) = inner.split_once('[')
+        {
+            return (
+                name.to_string(),
+                format!("[{model}]@{harness} ({pane})"),
+                model.to_string(),
+                harness.to_string(),
+                project,
+            );
+        }
+        return (
+            left.to_string(),
+            format!("@{harness} ({pane})"),
+            String::new(),
+            harness.to_string(),
+            project,
+        );
+    }
+    if let Some((prefix, rest)) = who.split_once(':') {
+        let name = rest.split('@').next().unwrap_or(rest);
+        if let Some((harness, model)) = prefix.split_once('/') {
+            return (
+                name.to_string(),
+                format!("[{model}]@{harness} ({pane})"),
+                model.to_string(),
+                harness.to_string(),
+                project,
+            );
+        }
+        return (
+            name.to_string(),
+            format!("@{prefix} ({pane})"),
+            String::new(),
+            prefix.to_string(),
+            project,
+        );
+    }
+    (who.to_string(), format!("({pane})"), String::new(), String::new(), project)
+}
+
+fn split_target(rec: &ChatRecord, names: &HashMap<String, String>) -> (String, String) {
+    let pane = if !rec.to_pane.is_empty() {
+        rec.to_pane.as_str()
+    } else if !rec.to_target.is_empty() {
+        rec.to_target.as_str()
+    } else {
+        "?"
+    };
+    let name = if !rec.to_name.is_empty() {
+        rec.to_name.as_str()
+    } else {
+        names.get(pane).map(String::as_str).unwrap_or("")
+    };
+    if !name.is_empty() {
+        let meta = if !rec.to_agent.is_empty() && rec.to_agent != name {
+            format!("@{} ({pane})", rec.to_agent)
+        } else {
+            format!("({pane})")
+        };
+        (name.to_string(), meta)
+    } else if !rec.to_agent.is_empty() {
+        (rec.to_agent.clone(), format!("({pane})"))
+    } else {
+        (pane.to_string(), String::new())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AgentInfo {
+    pane_id: String,
+    agent: String,
+    status: String,
+    label: String,
+    cwd: String,
+}
+
+fn list_herdr_agents() -> Vec<AgentInfo> {
+    if env::var("HERDR_ENV").as_deref() != Ok("1") {
+        return Vec::new();
+    }
+    let bin = env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string());
+    let Ok(out) = Command::new(bin).args(["agent", "list"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    val.pointer("/result/agents")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let pane_id = a.get("pane_id")?.as_str()?.to_string();
+                    let label = a
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| a.get("agent_name").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .unwrap_or("")
+                        .to_string();
+                    let cwd = a
+                        .get("foreground_cwd")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| a.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .unwrap_or("")
+                        .to_string();
+                    Some(AgentInfo {
+                        pane_id,
+                        agent: a.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
+                        status: a
+                            .get("agent_status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        label,
+                        cwd,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn demo_data() -> (Vec<AgentInfo>, Vec<ChatRecord>) {
+    let agents = vec![
+        AgentInfo {
+            pane_id: "w41:p3Z".into(),
+            agent: "pi".into(),
+            status: "working".into(),
+            label: "cg2_supervise".into(),
+            cwd: "/workspace/2026/character-constitutions".into(),
+        },
+        AgentInfo {
+            pane_id: "w41:p3G".into(),
+            agent: "agy".into(),
+            status: "done".into(),
+            label: "sweeper".into(),
+            cwd: "/workspace/2026/character-constitutions".into(),
+        },
+        AgentInfo {
+            pane_id: "w76:p1".into(),
+            agent: "claude".into(),
+            status: "idle".into(),
+            label: "reviewer".into(),
+            cwd: "/workspace/libgen-text2".into(),
+        },
+    ];
+    let now = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let records = vec![
+        ChatRecord {
+            ts: now.clone(),
+            from_pane: "w41:p3Z".into(),
+            from_sender: "cg2_supervise[gemini-4-neon]@pi w41:p3Z (coi-nixos:/workspace/2026/character-constitutions)".into(),
+            to_pane: "w41:p3G".into(),
+            to_target: "w41:p3G".into(),
+            to_agent: "agy".into(),
+            to_name: "sweeper".into(),
+            body: "Check **KL** on layer 18 (`<think>` untouched) before queueing `seed-43`.".into(),
+            ok: true,
+        },
+        ChatRecord {
+            ts: now,
+            from_pane: "w76:p1".into(),
+            from_sender: "reviewer[claude-opus]@claude w76:p1 (coi-nixos:/workspace/libgen-text2)".into(),
+            to_pane: "w41:p3Z".into(),
+            to_target: "w41:p3Z".into(),
+            to_agent: "pi".into(),
+            to_name: "cg2_supervise".into(),
+            body: "- `4g_spec_guard` looks clean\n- Ready to wire in `herdr-chat` Rust TUI!".into(),
+            ok: true,
+        },
+    ];
+    (agents, records)
+}
+
+#[derive(PartialEq, Eq)]
+enum Focus {
+    Composer,
+    Channels,
+}
+
+struct App {
+    log_path: PathBuf,
+    demo: bool,
+    file_pos: u64,
+    records: Vec<ChatRecord>,
+    agents: Vec<AgentInfo>,
+    agent_names: HashMap<String, String>,
+    agent_projects: HashMap<String, String>,
+    agent_families: HashMap<String, String>,
+    channel_ids: Vec<String>,
+    list_state: ListState,
+    focus: Focus,
+    input: String,
+    cursor: usize,
+    scroll: usize,
+    follow_tail: bool,
+    status_msg: Option<(String, Instant)>,
+    sidebar_area: Rect,
+    log_area: Rect,
+    composer_area: Rect,
+    send_tx: mpsc::Sender<Result<(), String>>,
+    send_rx: mpsc::Receiver<Result<(), String>>,
+}
+
+impl App {
+    fn new(log_path: PathBuf, demo: bool) -> Self {
+        let (send_tx, send_rx) = mpsc::channel();
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let mut app = Self {
+            log_path,
+            demo,
+            file_pos: 0,
+            records: Vec::new(),
+            agents: Vec::new(),
+            agent_names: HashMap::new(),
+            agent_projects: HashMap::new(),
+            agent_families: HashMap::new(),
+            channel_ids: vec!["#all".to_string()],
+            list_state,
+            focus: Focus::Composer,
+            input: String::new(),
+            cursor: 0,
+            scroll: 0,
+            follow_tail: true,
+            status_msg: None,
+            sidebar_area: Rect::default(),
+            log_area: Rect::default(),
+            composer_area: Rect::default(),
+            send_tx,
+            send_rx,
+        };
+        if demo {
+            let (agents, records) = demo_data();
+            app.agents = agents;
+            for r in &records {
+                app.learn_from_record(r);
+            }
+            app.records = records;
+            app.rebuild_channels();
+        } else {
+            app.refresh_agents();
+            app.poll_log();
+        }
+        app
+    }
+
+    fn current_channel(&self) -> &str {
+        self.list_state
+            .selected()
+            .and_then(|i| self.channel_ids.get(i))
+            .map(String::as_str)
+            .unwrap_or("#all")
+    }
+
+    fn learn_from_record(&mut self, rec: &ChatRecord) {
+        if !rec.from_pane.is_empty() {
+            let (nm, _, model, harness, proj) = parse_sender(rec);
+            if !nm.is_empty() && nm != rec.from_pane {
+                self.agent_names.insert(rec.from_pane.clone(), nm);
+            }
+            if !proj.is_empty() {
+                self.agent_projects.insert(rec.from_pane.clone(), proj);
+            }
+            let fam = model_family(&model, &harness);
+            if !model.is_empty() || !self.agent_families.contains_key(&rec.from_pane) {
+                self.agent_families.insert(rec.from_pane.clone(), fam.to_string());
+            }
+        }
+        if !rec.to_pane.is_empty()
+            && !self.agent_families.contains_key(&rec.to_pane)
+            && !rec.to_agent.is_empty()
+        {
+            self.agent_families.insert(
+                rec.to_pane.clone(),
+                model_family("", &rec.to_agent).to_string(),
+            );
+        }
+    }
+
+    fn refresh_agents(&mut self) {
+        if !self.demo {
+            self.agents = list_herdr_agents();
+        }
+        self.rebuild_channels();
+    }
+
+    fn rebuild_channels(&mut self) {
+        let prev = self.current_channel().to_string();
+        let mut ids = vec!["#all".to_string()];
+        for a in &self.agents {
+            if !ids.contains(&a.pane_id) {
+                ids.push(a.pane_id.clone());
+            }
+            let proj = basename(&a.cwd);
+            if !proj.is_empty() {
+                self.agent_projects.insert(a.pane_id.clone(), proj.clone());
+            }
+            self.agent_families
+                .entry(a.pane_id.clone())
+                .or_insert_with(|| model_family("", &a.agent).to_string());
+            if !a.label.is_empty() {
+                self.agent_names.insert(a.pane_id.clone(), a.label.clone());
+            } else if !self.agent_names.contains_key(&a.pane_id) && !proj.is_empty() {
+                self.agent_names.insert(a.pane_id.clone(), proj);
+            }
+        }
+        let idx = ids.iter().position(|id| id == &prev).unwrap_or(0);
+        self.channel_ids = ids;
+        self.list_state.select(Some(idx));
+    }
+
+    fn poll_log(&mut self) {
+        if self.demo || !self.log_path.exists() {
+            return;
+        }
+        let Ok(meta) = self.log_path.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if len < self.file_pos {
+            self.file_pos = 0;
+            self.records.clear();
+        }
+        if len == self.file_pos {
+            return;
+        }
+        let Ok(mut f) = File::open(&self.log_path) else {
+            return;
+        };
+        if f.seek(SeekFrom::Start(self.file_pos)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(f);
+        let mut line = String::new();
+        let mut added = false;
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(rec) = serde_json::from_str::<ChatRecord>(trimmed)
+            {
+                self.learn_from_record(&rec);
+                self.records.push(rec);
+                added = true;
+            }
+            line.clear();
+        }
+        if let Ok(pos) = reader.stream_position() {
+            self.file_pos = pos;
+        }
+        if added {
+            self.rebuild_channels();
+        }
+    }
+
+    fn matches_channel(&self, rec: &ChatRecord) -> bool {
+        let ch = self.current_channel();
+        ch == "#all" || rec.from_pane == ch || rec.to_pane == ch || rec.to_target == ch
+    }
+
+    fn build_log_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let mut matched = 0usize;
+        for rec in &self.records {
+            if !self.matches_channel(rec) {
+                continue;
+            }
+            matched += 1;
+            let ts = rec.ts.get(11..19).unwrap_or("??:??:??");
+            let from_pane = if rec.from_pane.is_empty() { "?" } else { &rec.from_pane };
+            let to_pane = if !rec.to_pane.is_empty() {
+                &rec.to_pane
+            } else if !rec.to_target.is_empty() {
+                &rec.to_target
+            } else {
+                "?"
+            };
+            let (frm_name, frm_meta, model, harness, frm_proj) = parse_sender(rec);
+            let (to_name, to_meta) = split_target(rec, &self.agent_names);
+            let frm_fam = if !model.is_empty() {
+                model_family(&model, &harness)
+            } else {
+                self.agent_families
+                    .get(from_pane)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| model_family("", &harness))
+            };
+            let to_fam = self
+                .agent_families
+                .get(to_pane)
+                .map(String::as_str)
+                .unwrap_or_else(|| model_family("", &rec.to_agent));
+            let frm_col = project_color(if !frm_proj.is_empty() {
+                &frm_proj
+            } else {
+                self.agent_projects
+                    .get(from_pane)
+                    .map(String::as_str)
+                    .unwrap_or(from_pane)
+            });
+            let to_col = project_color(
+                self.agent_projects
+                    .get(to_pane)
+                    .map(String::as_str)
+                    .unwrap_or(to_pane),
+            );
+
+            let mut hdr = vec![
+                Span::styled(format!("[{ts}] "), Style::default().fg(Color::DarkGray)),
+                Span::raw(format!("{} ", avatar(from_pane, frm_fam))),
+                Span::styled(
+                    frm_name,
+                    Style::default().fg(frm_col).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !frm_meta.is_empty() {
+                hdr.push(Span::styled(
+                    format!(" {frm_meta}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            hdr.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+            hdr.push(Span::raw(format!("{} ", avatar(to_pane, to_fam))));
+            hdr.push(Span::styled(
+                to_name,
+                Style::default().fg(to_col).add_modifier(Modifier::BOLD),
+            ));
+            if !to_meta.is_empty() {
+                hdr.push(Span::styled(
+                    format!(" {to_meta}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            if !rec.ok {
+                hdr.push(Span::styled(
+                    " [FAILED]",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::from(hdr));
+            lines.extend(render_markdown(rec.body.trim(), "  "));
+            lines.push(Line::default());
+        }
+        if matched == 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Listening on {} (no messages yet). Click a pane or type `/to <pane> <msg>`.",
+                    self.log_path.display()
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now()));
+    }
+
+    fn submit_input(&mut self) {
+        let raw = self.input.trim().to_string();
+        self.input.clear();
+        self.cursor = 0;
+        if raw.is_empty() {
+            return;
+        }
+        if raw == "/all" {
+            self.list_state.select(Some(0));
+            self.follow_tail = true;
+            return;
+        }
+        let (target, msg) = if let Some(rest) = raw.strip_prefix("/to ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            let Some(t) = parts.next() else { return };
+            let Some(m) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                self.set_status("Usage: /to <pane-or-name> <message>");
+                return;
+            };
+            (t.to_string(), m.to_string())
+        } else if self.current_channel() != "#all" {
+            (self.current_channel().to_string(), raw)
+        } else {
+            self.set_status("Select a pane on the left or use `/to <pane> <message>`");
+            return;
+        };
+
+        if self.demo {
+            self.records.push(ChatRecord {
+                ts: Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                from_pane: "tui".into(),
+                from_sender: "user@tui tui (local:demo)".into(),
+                to_pane: target.clone(),
+                to_target: target,
+                to_agent: "demo".into(),
+                to_name: String::new(),
+                body: msg,
+                ok: true,
+            });
+            self.follow_tail = true;
+            return;
+        }
+
+        let tx = self.send_tx.clone();
+        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-chat"));
+        self.set_status(format!("Sending to {target}..."));
+        thread::spawn(move || {
+            let res = Command::new(exe)
+                .args(["send", &target, &msg])
+                .output()
+                .map_err(|e| format!("send error: {e}"))
+                .and_then(|o| {
+                    if o.status.success() {
+                        Ok(())
+                    } else {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        Err(if err.is_empty() {
+                            format!("send exited {}", o.status)
+                        } else {
+                            err
+                        })
+                    }
+                });
+            let _ = tx.send(res);
+        });
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('c') => return true,
+                KeyCode::Char('r') => {
+                    self.refresh_agents();
+                    self.poll_log();
+                    self.set_status("Refreshed");
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Tab => {
+                self.focus = if self.focus == Focus::Composer {
+                    Focus::Channels
+                } else {
+                    Focus::Composer
+                };
+            }
+            KeyCode::PageUp => {
+                self.follow_tail = false;
+                self.scroll = self.scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(10);
+            }
+            _ if self.focus == Focus::Channels => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return true,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let i = self.list_state.selected().unwrap_or(0).saturating_sub(1);
+                    self.list_state.select(Some(i));
+                    self.follow_tail = true;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max = self.channel_ids.len().saturating_sub(1);
+                    let i = (self.list_state.selected().unwrap_or(0) + 1).min(max);
+                    self.list_state.select(Some(i));
+                    self.follow_tail = true;
+                }
+                KeyCode::Enter => {
+                    self.focus = Focus::Composer;
+                }
+                _ => {}
+            },
+            _ => match key.code {
+                KeyCode::Enter => self.submit_input(),
+                KeyCode::Backspace => {
+                    if self.cursor > 0 {
+                        let prev = self.input[..self.cursor]
+                            .char_indices()
+                            .last()
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        self.input.remove(prev);
+                        self.cursor = prev;
+                    }
+                }
+                KeyCode::Left => {
+                    if self.cursor > 0 {
+                        self.cursor = self.input[..self.cursor]
+                            .char_indices()
+                            .last()
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                    }
+                }
+                KeyCode::Right => {
+                    if self.cursor < self.input.len() {
+                        self.cursor += self.input[self.cursor..]
+                            .chars()
+                            .next()
+                            .map(char::len_utf8)
+                            .unwrap_or(0);
+                    }
+                }
+                KeyCode::Home => self.cursor = 0,
+                KeyCode::End => self.cursor = self.input.len(),
+                KeyCode::Char(c) => {
+                    self.input.insert(self.cursor, c);
+                    self.cursor += c.len_utf8();
+                }
+                _ => {}
+            },
+        }
+        false
+    }
+
+    fn handle_mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
+        let inside = |r: Rect| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height;
+        match kind {
+            MouseEventKind::ScrollUp if inside(self.log_area) => {
+                self.follow_tail = false;
+                self.scroll = self.scroll.saturating_sub(3);
+            }
+            MouseEventKind::ScrollDown if inside(self.log_area) => {
+                self.scroll = self.scroll.saturating_add(3);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if inside(self.sidebar_area) && row > self.sidebar_area.y {
+                    let idx = (row - self.sidebar_area.y - 1) as usize;
+                    if idx < self.channel_ids.len() {
+                        self.list_state.select(Some(idx));
+                        self.follow_tail = true;
+                    }
+                } else if inside(self.composer_area) {
+                    self.focus = Focus::Composer;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, frame: &mut ratatui::Frame) {
+        let root = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(1)])
+            .split(frame.area());
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(30), Constraint::Min(20)])
+            .split(root[0]);
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(3)])
+            .split(body[1]);
+
+        self.sidebar_area = body[0];
+        self.log_area = right[0];
+        self.composer_area = right[1];
+
+        // Sidebar channel list
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for r in &self.records {
+            if !r.from_pane.is_empty() {
+                *counts.entry(&r.from_pane).or_default() += 1;
+            }
+            if !r.to_pane.is_empty() {
+                *counts.entry(&r.to_pane).or_default() += 1;
+            }
+        }
+        let items: Vec<ListItem> = self
+            .channel_ids
+            .iter()
+            .map(|cid| {
+                if cid == "#all" {
+                    return ListItem::new(Line::from(Span::styled(
+                        format!("# all ({})", self.records.len()),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                }
+                let agent = self.agents.iter().find(|a| &a.pane_id == cid);
+                let (icon, ic_col) = status_icon(agent.map(|a| a.status.as_str()).unwrap_or(""));
+                let fam = self.agent_families.get(cid).map(String::as_str).unwrap_or("other");
+                let name = self.agent_names.get(cid).map(String::as_str).unwrap_or(cid);
+                let proj = self.agent_projects.get(cid).map(String::as_str).unwrap_or(cid);
+                let n = counts.get(cid.as_str()).copied().unwrap_or(0);
+                let mut spans = vec![
+                    Span::styled(format!("{icon} "), Style::default().fg(ic_col)),
+                    Span::raw(format!("{} ", avatar(cid, fam))),
+                    Span::styled(
+                        name.to_string(),
+                        Style::default()
+                            .fg(project_color(proj))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if n > 0 {
+                    spans.push(Span::styled(
+                        format!(" ({n})"),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if name != cid {
+                    spans.push(Span::styled(
+                        format!(" {cid}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+
+        let sidebar_border = if self.focus == Focus::Channels {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(" CHANNELS ")
+                    .borders(Borders::ALL)
+                    .border_style(sidebar_border),
+            )
+            .highlight_style(Style::default().bg(Color::Rgb(45, 50, 65)));
+        frame.render_stateful_widget(list, body[0], &mut self.list_state);
+
+        // Main log
+        let log_lines = self.build_log_lines();
+        let inner_w = right[0].width.saturating_sub(2).max(1) as usize;
+        let inner_h = right[0].height.saturating_sub(2) as usize;
+        let total_rows: usize = log_lines
+            .iter()
+            .map(|l| {
+                let w: usize = l.spans.iter().map(|s| s.content.width()).sum();
+                w.max(1).div_ceil(inner_w)
+            })
+            .sum();
+        let max_scroll = total_rows.saturating_sub(inner_h);
+        if self.follow_tail || self.scroll >= max_scroll {
+            self.scroll = max_scroll;
+            self.follow_tail = true;
+        }
+        let ch = self.current_channel();
+        let topic = if ch == "#all" {
+            format!(" #all — {} ", if self.demo { "demo" } else { "peer-chat.jsonl" })
+        } else {
+            let nm = self.agent_names.get(ch).map(String::as_str).unwrap_or(ch);
+            format!(" {nm} ({ch}) ")
+        };
+        let log_widget = Paragraph::new(log_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((self.scroll.min(u16::MAX as usize) as u16, 0))
+            .block(
+                Block::default()
+                    .title(topic)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            );
+        frame.render_widget(log_widget, right[0]);
+
+        // Composer
+        let placeholder = if ch == "#all" {
+            "Select a pane or type `/to <pane> <message>`"
+        } else {
+            "Message selected pane (or `/to <pane> <msg>`, `/all`)"
+        };
+        let composer_text = if self.input.is_empty() {
+            Line::from(Span::styled(placeholder, Style::default().fg(Color::DarkGray)))
+        } else {
+            Line::from(Span::raw(self.input.as_str()))
+        };
+        let comp_border = if self.focus == Focus::Composer {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let composer = Paragraph::new(composer_text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(comp_border),
+        );
+        frame.render_widget(composer, right[1]);
+        if self.focus == Focus::Composer {
+            let cx = self.input[..self.cursor].width() as u16;
+            frame.set_cursor_position((right[1].x + 1 + cx.min(right[1].width.saturating_sub(3)), right[1].y + 1));
+        }
+
+        // Footer bar
+        let footer = if let Some((msg, t)) = &self.status_msg
+            && t.elapsed() < Duration::from_secs(6)
+        {
+            Line::from(Span::styled(format!(" {msg}"), Style::default().fg(Color::Yellow)))
+        } else {
+            Line::from(Span::styled(
+                " ^Q Quit  ^R Refresh  Tab Focus  PgUp/Wheel Scroll  Click channel",
+                Style::default().fg(Color::DarkGray),
+            ))
+        };
+        frame.render_widget(Paragraph::new(footer), root[1]);
+    }
+}
+
+pub fn run(log: Option<PathBuf>, demo: bool) -> Result<ExitCode, String> {
+    let log_path = log.unwrap_or_else(default_log_path);
+    let mut app = App::new(log_path, demo);
+    let mut terminal = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture).map_err(|e| format!("mouse enable failed: {e}"))?;
+
+    let mut last_poll = Instant::now();
+    let mut last_agents = Instant::now();
+    let mut quit = false;
+
+    while !quit {
+        if let Ok(res) = app.send_rx.try_recv() {
+            match res {
+                Ok(()) => {
+                    app.poll_log();
+                    app.set_status("Sent");
+                }
+                Err(e) => app.set_status(format!("Send failed: {e}")),
+            }
+        }
+        if last_poll.elapsed() >= Duration::from_millis(500) {
+            app.poll_log();
+            last_poll = Instant::now();
+        }
+        if last_agents.elapsed() >= Duration::from_secs(5) {
+            app.refresh_agents();
+            last_agents = Instant::now();
+        }
+
+        terminal
+            .draw(|f| app.render(f))
+            .map_err(|e| format!("draw error: {e}"))?;
+
+        if event::poll(Duration::from_millis(120)).map_err(|e| format!("poll error: {e}"))? {
+            match event::read().map_err(|e| format!("event error: {e}"))? {
+                Event::Key(k) => quit = app.handle_key(k),
+                Event::Mouse(m) => app.handle_mouse(m.kind, m.column, m.row),
+                _ => {}
+            }
+        }
+    }
+
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    Ok(ExitCode::SUCCESS)
+}

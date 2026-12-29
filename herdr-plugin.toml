@@ -1,0 +1,27 @@
+id = "herdr-chat"
+name = "Herdr Chat"
+version = "0.1.0"
+min_herdr_version = "0.9.3"
+description = "Safer peer messaging wrapper and IRC/Matrix-style ratatui viewer for Herdr panes."
+platforms = ["linux", "macos"]
+
+[[build]]
+command = ["cargo", "build", "--release", "--locked"]
+
+[[panes]]
+id = "chat"
+title = "Peer Chat"
+placement = "split"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/target/release/herdr-chat\" tui"]
+
+[[actions]]
+id = "open"
+title = "Peer Chat: open split"
+contexts = ["pane", "workspace"]
+command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin herdr-chat --entrypoint chat --placement split"]
+
+[[actions]]
+id = "open-tab"
+title = "Peer Chat: open tab"
+contexts = ["pane", "workspace"]
+command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin herdr-chat --entrypoint chat --placement tab"]

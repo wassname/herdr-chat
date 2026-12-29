@@ -1,0 +1,21 @@
+[package]
+name = "herdr-chat"
+version = "0.1.0"
+edition = "2024"
+description = "Safer peer messaging wrapper and IRC/Matrix-style ratatui viewer for Herdr panes"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+jiff = "0.2"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = "0.30"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
