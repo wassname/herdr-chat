@@ -1,11 +1,10 @@
-use crate::md::render_markdown;
 use crate::send::{ChatRecord, default_log_path};
-use crossterm::event::{
+use jiff::Timestamp;
+use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
     MouseButton, MouseEventKind,
 };
-use crossterm::execute;
-use jiff::Timestamp;
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -13,6 +12,7 @@ use ratatui::widgets::{
     Block, Borders, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
     ScrollbarState,
 };
+use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -20,10 +20,38 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use tui_input::Input;
+use tui_input::backend::crossterm::EventHandler;
 use unicode_width::UnicodeWidthStr;
+
+static HTML_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"</?[A-Za-z][A-Za-z0-9_-]*(?:\s[^>\n]*)?>").unwrap());
+
+/// Render Markdown via `tui-markdown`, escaping raw `<tag>` tokens outside code so `<think>` stays visible.
+fn render_markdown(input: &str, indent: &str) -> Vec<Line<'static>> {
+    let escaped = HTML_TAG_RE.replace_all(input, |caps: &regex::Captures| {
+        format!("\\{}", &caps[0])
+    });
+    tui_markdown::from_str(&escaped)
+        .lines
+        .into_iter()
+        .map(|l| {
+            let mut spans = Vec::with_capacity(l.spans.len() + 1);
+            if !indent.is_empty() {
+                spans.push(Span::raw(indent.to_string()));
+            }
+            spans.extend(
+                l.spans
+                    .into_iter()
+                    .map(|s| Span::styled(s.content.into_owned(), s.style)),
+            );
+            Line::from(spans)
+        })
+        .collect()
+}
 
 const PALETTE: &[Color] = &[
     Color::Cyan,
@@ -325,8 +353,7 @@ struct App {
     channel_ids: Vec<String>,
     list_state: ListState,
     focus: Focus,
-    input: String,
-    cursor: usize,
+    input: Input,
     scroll: usize,
     follow_tail: bool,
     expanded: HashSet<usize>,
@@ -420,8 +447,7 @@ impl App {
             channel_ids: vec!["#all".to_string()],
             list_state,
             focus: Focus::Composer,
-            input: String::new(),
-            cursor: 0,
+            input: Input::default(),
             scroll: 0,
             follow_tail: true,
             expanded: HashSet::new(),
@@ -705,9 +731,8 @@ impl App {
     }
 
     fn submit_input(&mut self) {
-        let raw = self.input.trim().to_string();
-        self.input.clear();
-        self.cursor = 0;
+        let raw = self.input.value().trim().to_string();
+        self.input.reset();
         if raw.is_empty() {
             return;
         }
@@ -829,42 +854,9 @@ impl App {
             },
             _ => match key.code {
                 KeyCode::Enter => self.submit_input(),
-                KeyCode::Backspace => {
-                    if self.cursor > 0 {
-                        let prev = self.input[..self.cursor]
-                            .char_indices()
-                            .last()
-                            .map(|(i, _)| i)
-                            .unwrap_or(0);
-                        self.input.remove(prev);
-                        self.cursor = prev;
-                    }
+                _ => {
+                    self.input.handle_event(&Event::Key(key));
                 }
-                KeyCode::Left => {
-                    if self.cursor > 0 {
-                        self.cursor = self.input[..self.cursor]
-                            .char_indices()
-                            .last()
-                            .map(|(i, _)| i)
-                            .unwrap_or(0);
-                    }
-                }
-                KeyCode::Right => {
-                    if self.cursor < self.input.len() {
-                        self.cursor += self.input[self.cursor..]
-                            .chars()
-                            .next()
-                            .map(char::len_utf8)
-                            .unwrap_or(0);
-                    }
-                }
-                KeyCode::Home => self.cursor = 0,
-                KeyCode::End => self.cursor = self.input.len(),
-                KeyCode::Char(c) => {
-                    self.input.insert(self.cursor, c);
-                    self.cursor += c.len_utf8();
-                }
-                _ => {}
             },
         }
         false
@@ -1041,31 +1033,38 @@ impl App {
             );
         }
 
-        // Composer
+        // Composer (backed by tui-input: word jumps, Ctrl+U/W/K/A/E, horizontal scroll)
+        let comp_w = right[1].width.saturating_sub(2) as usize;
+        let input_scroll = self.input.visual_scroll(comp_w);
         let placeholder = if ch == "#all" {
             "Select a pane or type `/to <pane> <message>`"
         } else {
             "Message selected pane (or `/to <pane> <msg>`, `/all`)"
         };
-        let composer_text = if self.input.is_empty() {
+        let composer_text = if self.input.value().is_empty() {
             Line::from(Span::styled(placeholder, Style::default().fg(Color::DarkGray)))
         } else {
-            Line::from(Span::raw(self.input.as_str()))
+            Line::from(Span::raw(self.input.value()))
         };
         let comp_border = if self.focus == Focus::Composer {
             Style::default().fg(Color::Cyan)
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let composer = Paragraph::new(composer_text).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(comp_border),
-        );
+        let composer = Paragraph::new(composer_text)
+            .scroll((0, input_scroll as u16))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(comp_border),
+            );
         frame.render_widget(composer, right[1]);
         if self.focus == Focus::Composer {
-            let cx = self.input[..self.cursor].width() as u16;
-            frame.set_cursor_position((right[1].x + 1 + cx.min(right[1].width.saturating_sub(3)), right[1].y + 1));
+            let cx = self.input.visual_cursor().saturating_sub(input_scroll) as u16;
+            frame.set_cursor_position((
+                right[1].x + 1 + cx.min(right[1].width.saturating_sub(3)),
+                right[1].y + 1,
+            ));
         }
 
         // Footer bar
@@ -1128,4 +1127,22 @@ pub fn run(log: Option<PathBuf>, demo: bool) -> Result<ExitCode, String> {
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_markdown_preserves_think_tag() {
+        let lines = render_markdown("zero <think> touch and **bold** `code`", "  ");
+        let joined: String = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("zero <think> touch"), "got: {joined}");
+        assert!(joined.contains("bold"));
+        assert!(joined.contains("code"));
+    }
 }
