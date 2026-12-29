@@ -9,9 +9,12 @@ use jiff::Timestamp;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState,
+};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
@@ -326,12 +329,78 @@ struct App {
     cursor: usize,
     scroll: usize,
     follow_tail: bool,
+    expanded: HashSet<usize>,
+    expand_all: bool,
+    row_to_record: Vec<Option<usize>>,
     status_msg: Option<(String, Instant)>,
     sidebar_area: Rect,
     log_area: Rect,
     composer_area: Rect,
     send_tx: mpsc::Sender<Result<(), String>>,
     send_rx: mpsc::Receiver<Result<(), String>>,
+}
+
+fn wrap_line(line: Line<'static>, max_w: usize) -> Vec<Line<'static>> {
+    let max_w = max_w.max(4);
+    let total_w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+    if total_w <= max_w {
+        return vec![line];
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+    for span in line.spans {
+        let style = span.style;
+        let mut word = String::new();
+        for ch in span.content.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if ch.is_whitespace() {
+                if !word.is_empty() {
+                    let ww = word.width();
+                    if cur_w > 0 && cur_w + ww > max_w {
+                        out.push(Line::from(std::mem::take(&mut cur)));
+                        cur_w = 0;
+                    }
+                    cur.push(Span::styled(std::mem::take(&mut word), style));
+                    cur_w += ww;
+                }
+                if cur_w + cw > max_w {
+                    out.push(Line::from(std::mem::take(&mut cur)));
+                    cur_w = 0;
+                } else {
+                    cur.push(Span::styled(ch.to_string(), style));
+                    cur_w += cw;
+                }
+            } else {
+                word.push(ch);
+                if word.width() >= max_w {
+                    if cur_w > 0 {
+                        out.push(Line::from(std::mem::take(&mut cur)));
+                        cur_w = 0;
+                    }
+                    let ww = word.width();
+                    cur.push(Span::styled(std::mem::take(&mut word), style));
+                    cur_w += ww;
+                }
+            }
+        }
+        if !word.is_empty() {
+            let ww = word.width();
+            if cur_w > 0 && cur_w + ww > max_w {
+                out.push(Line::from(std::mem::take(&mut cur)));
+                cur_w = 0;
+            }
+            cur.push(Span::styled(word, style));
+            cur_w += ww;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(Line::from(cur));
+    }
+    if out.is_empty() {
+        out.push(Line::default());
+    }
+    out
 }
 
 impl App {
@@ -355,6 +424,9 @@ impl App {
             cursor: 0,
             scroll: 0,
             follow_tail: true,
+            expanded: HashSet::new(),
+            expand_all: false,
+            row_to_record: Vec::new(),
             status_msg: None,
             sidebar_area: Rect::default(),
             log_area: Rect::default(),
@@ -493,10 +565,12 @@ impl App {
         ch == "#all" || rec.from_pane == ch || rec.to_pane == ch || rec.to_target == ch
     }
 
-    fn build_log_lines(&self) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
+    fn build_log_lines(&self, inner_w: usize) -> Vec<(Option<usize>, Line<'static>)> {
+        const COLLAPSE_AT: usize = 6;
+        const PREVIEW_ROWS: usize = 4;
+        let mut lines: Vec<(Option<usize>, Line<'static>)> = Vec::new();
         let mut matched = 0usize;
-        for rec in &self.records {
+        for (idx, rec) in self.records.iter().enumerate() {
             if !self.matches_channel(rec) {
                 continue;
             }
@@ -572,18 +646,56 @@ impl App {
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 ));
             }
-            lines.push(Line::from(hdr));
-            lines.extend(render_markdown(rec.body.trim(), "  "));
-            lines.push(Line::default());
+            let wrapped_body: Vec<Line<'static>> = render_markdown(rec.body.trim(), "  ")
+                .into_iter()
+                .flat_map(|l| wrap_line(l, inner_w))
+                .collect();
+            let collapsible = wrapped_body.len() > COLLAPSE_AT;
+            let is_expanded = self.expand_all || self.expanded.contains(&idx);
+            let owner = collapsible.then_some(idx);
+
+            for hl in wrap_line(Line::from(hdr), inner_w) {
+                lines.push((owner, hl));
+            }
+            if collapsible && !is_expanded {
+                let hidden = wrapped_body.len() - PREVIEW_ROWS;
+                for l in wrapped_body.into_iter().take(PREVIEW_ROWS) {
+                    lines.push((owner, l));
+                }
+                lines.push((
+                    owner,
+                    Line::from(Span::styled(
+                        format!("  ▸ +{hidden} more lines (click to expand)"),
+                        Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+                    )),
+                ));
+            } else {
+                for l in wrapped_body {
+                    lines.push((owner, l));
+                }
+                if collapsible {
+                    lines.push((
+                        owner,
+                        Line::from(Span::styled(
+                            "  ▾ collapse (click)",
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                    ));
+                }
+            }
+            lines.push((None, Line::default()));
         }
         if matched == 0 {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "Listening on {} (no messages yet). Click a pane or type `/to <pane> <msg>`.",
-                    self.log_path.display()
-                ),
-                Style::default().fg(Color::DarkGray),
-            )));
+            lines.push((
+                None,
+                Line::from(Span::styled(
+                    format!(
+                        "Listening on {} (no messages yet). Click a pane or type `/to <pane> <msg>`.",
+                        self.log_path.display()
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ));
         }
         lines
     }
@@ -667,6 +779,16 @@ impl App {
                     self.refresh_agents();
                     self.poll_log();
                     self.set_status("Refreshed");
+                    return false;
+                }
+                KeyCode::Char('e') => {
+                    self.expand_all = !self.expand_all;
+                    self.expanded.clear();
+                    self.set_status(if self.expand_all {
+                        "Expanded all messages"
+                    } else {
+                        "Collapsed long messages"
+                    });
                     return false;
                 }
                 _ => {}
@@ -765,6 +887,21 @@ impl App {
                         self.list_state.select(Some(idx));
                         self.follow_tail = true;
                     }
+                } else if inside(self.log_area)
+                    && row > self.log_area.y
+                    && row + 1 < self.log_area.y + self.log_area.height
+                {
+                    let visual_row = self.scroll + (row - self.log_area.y - 1) as usize;
+                    if let Some(Some(rec_idx)) = self.row_to_record.get(visual_row).copied() {
+                        if self.expand_all {
+                            // Leaving expand-all mode: collapse just this message.
+                            self.expand_all = false;
+                            self.expanded = (0..self.records.len()).filter(|&i| i != rec_idx).collect();
+                        } else if !self.expanded.remove(&rec_idx) {
+                            self.expanded.insert(rec_idx);
+                        }
+                        self.follow_tail = false;
+                    }
                 } else if inside(self.composer_area) {
                     self.focus = Focus::Composer;
                 }
@@ -858,31 +995,35 @@ impl App {
             .highlight_style(Style::default().bg(Color::Rgb(45, 50, 65)));
         frame.render_stateful_widget(list, body[0], &mut self.list_state);
 
-        // Main log
-        let log_lines = self.build_log_lines();
+        // Main log (pre-wrapped to inner_w so collapse thresholds & click hit-testing are exact)
         let inner_w = right[0].width.saturating_sub(2).max(1) as usize;
-        let inner_h = right[0].height.saturating_sub(2) as usize;
-        let total_rows: usize = log_lines
-            .iter()
-            .map(|l| {
-                let w: usize = l.spans.iter().map(|s| s.content.width()).sum();
-                w.max(1).div_ceil(inner_w)
-            })
-            .sum();
+        let inner_h = right[0].height.saturating_sub(2).max(1) as usize;
+        let tagged = self.build_log_lines(inner_w);
+        self.row_to_record.clear();
+        let mut log_lines = Vec::with_capacity(tagged.len());
+        for (owner, line) in tagged {
+            self.row_to_record.push(owner);
+            log_lines.push(line);
+        }
+        let total_rows = self.row_to_record.len();
         let max_scroll = total_rows.saturating_sub(inner_h);
         if self.follow_tail || self.scroll >= max_scroll {
             self.scroll = max_scroll;
             self.follow_tail = true;
         }
         let ch = self.current_channel();
+        let scroll_badge = if self.follow_tail { "" } else { " [scrolled]" };
         let topic = if ch == "#all" {
-            format!(" #all — {} ", if self.demo { "demo" } else { "peer-chat.jsonl" })
+            format!(
+                " #all — {}{} ",
+                if self.demo { "demo" } else { "peer-chat.jsonl" },
+                scroll_badge
+            )
         } else {
             let nm = self.agent_names.get(ch).map(String::as_str).unwrap_or(ch);
-            format!(" {nm} ({ch}) ")
+            format!(" {nm} ({ch}){scroll_badge} ")
         };
         let log_widget = Paragraph::new(log_lines)
-            .wrap(Wrap { trim: false })
             .scroll((self.scroll.min(u16::MAX as usize) as u16, 0))
             .block(
                 Block::default()
@@ -891,6 +1032,14 @@ impl App {
                     .border_style(Style::default().fg(Color::DarkGray)),
             );
         frame.render_widget(log_widget, right[0]);
+        if max_scroll > 0 {
+            let mut sb_state = ScrollbarState::new(max_scroll).position(self.scroll);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                right[0],
+                &mut sb_state,
+            );
+        }
 
         // Composer
         let placeholder = if ch == "#all" {
@@ -926,7 +1075,7 @@ impl App {
             Line::from(Span::styled(format!(" {msg}"), Style::default().fg(Color::Yellow)))
         } else {
             Line::from(Span::styled(
-                " ^Q Quit  ^R Refresh  Tab Focus  PgUp/Wheel Scroll  Click channel",
+                " ^Q Quit  ^R Refresh  ^E Expand/Collapse all  Tab Focus  Wheel/PgUp Scroll  Click msg/channel",
                 Style::default().fg(Color::DarkGray),
             ))
         };
