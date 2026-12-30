@@ -25,6 +25,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List live Herdr agent panes with names, models, harness, status, and cwd
+    #[command(visible_alias = "list")]
+    Peers(send::PeersArgs),
     /// Send a peer message safely to a live Herdr agent pane
     Send(send::SendArgs),
     /// Open the IRC/Matrix-style peer chat viewer
@@ -51,10 +54,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let Some(cmd) = cli.command else {
-        eprintln!("Usage: herdr-chat <send|tui|open|--skill> (try --help)");
+        eprintln!("Usage: herdr-chat <peers|send|tui|open|--skill> (try --help)");
         return ExitCode::from(2);
     };
     let res = match cmd {
+        Command::Peers(args) => send::run_peers(args),
         Command::Send(args) => send::run(args),
         Command::Tui { log, demo } => tui::run(log, demo),
         Command::Open { tab } => send::toggle_pane(tab),

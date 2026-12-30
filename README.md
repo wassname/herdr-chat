@@ -17,6 +17,7 @@ herdr-chat tui --demo
 The [herdr-chat skill](skills/herdr-chat/SKILL.md) shows coding agents how to message peer panes. Run `herdr-chat --skill` to print it for any agent.
 
 ```sh
+herdr-chat peers                                              # list panes with self, name, model, harness, status, cwd
 herdr-chat send w2:p1 "Tests pass on commit abc123. Ready for review."
 ```
 

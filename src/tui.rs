@@ -1,4 +1,4 @@
-use crate::send::{ChatRecord, default_log_path, herdr_bin, send_from_tui};
+use crate::send::{ChatRecord, default_log_path, list_peers, send_from_tui};
 use jiff::Timestamp;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -13,13 +13,12 @@ use ratatui::widgets::{
     ScrollbarState,
 };
 use regex::Regex;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::{LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -329,48 +328,18 @@ fn list_herdr_agents() -> Option<Vec<AgentInfo>> {
     if env::var("HERDR_ENV").as_deref() != Ok("1") {
         return Some(Vec::new());
     }
-    let out = Command::new(herdr_bin()).args(["agent", "list"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val = serde_json::from_slice::<Value>(&out.stdout).ok()?;
-    let arr = val.pointer("/result/agents")?.as_array()?;
-    Some(
-        arr.iter()
-            .filter_map(|a| {
-                let pane_id = a.get("pane_id")?.as_str()?.to_string();
-                let label = a
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        a.get("agent_name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                let cwd = a
-                    .get("foreground_cwd")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| a.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                    .unwrap_or("")
-                    .to_string();
-                Some(AgentInfo {
-                    pane_id,
-                    agent: a.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
-                    status: a
-                        .get("agent_status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    label,
-                    cwd,
-                })
+    list_peers(None, false).ok().map(|peers| {
+        peers
+            .into_iter()
+            .map(|p| AgentInfo {
+                pane_id: p.pane_id,
+                agent: p.harness,
+                status: p.status,
+                label: p.name,
+                cwd: p.cwd,
             })
-            .collect(),
-    )
+            .collect()
+    })
 }
 
 fn demo_data() -> (Vec<AgentInfo>, Vec<ChatRecord>) {

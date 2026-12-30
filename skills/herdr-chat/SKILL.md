@@ -7,11 +7,11 @@ description: "Safe peer messaging between live Herdr coding-agent panes (`herdr-
 
 Send peer messages between live coding-agent panes in Herdr and watch them in an IRC/Matrix-style TUI.
 
-Verify you are inside Herdr first:
+Verify you are inside Herdr and list live peers (pane ID, `*` on yourself, name, model, harness, status, last-active age, cwd, and session ID for `asf -r <session>`):
 
 ```bash
 test "${HERDR_ENV:-}" = 1
-herdr agent list
+herdr-chat peers               # add --workspace, --cwd, or --json
 ```
 
 ## Send a peer message

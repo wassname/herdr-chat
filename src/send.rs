@@ -6,14 +6,15 @@ use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::LazyLock;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -800,6 +801,284 @@ pub fn toggle_pane(as_tab: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
+#[derive(Args, Debug)]
+pub struct PeersArgs {
+    /// Only peers in the current Herdr workspace
+    #[arg(short, long)]
+    pub workspace: bool,
+    /// Only peers sharing the current working directory
+    #[arg(long)]
+    pub cwd: bool,
+    /// Saved Herdr SSH machine label
+    #[arg(long)]
+    pub machine: Option<String>,
+    /// Output JSON instead of a table
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerInfo {
+    pub pane_id: String,
+    pub is_self: bool,
+    pub name: String,
+    pub model: String,
+    pub harness: String,
+    pub status: String,
+    pub focused: bool,
+    pub age: String,
+    pub session: String,
+    pub cwd: String,
+}
+
+fn pi_title_name(title: &str) -> String {
+    let mut parts = title.split(" - ");
+    match (parts.next(), parts.next()) {
+        (Some("π"), Some(name)) => name.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+fn session_id(kind: &str, val: &str) -> String {
+    if val.is_empty() {
+        return String::new();
+    }
+    if kind != "path" {
+        return val.to_string();
+    }
+    let stem = Path::new(val).file_stem().and_then(|s| s.to_str()).unwrap_or(val);
+    // Pi filenames are `<timestamp>_<uuid>.jsonl`; strip the timestamp prefix when present.
+    stem.rsplit_once('_').map(|(_, id)| id).unwrap_or(stem).to_string()
+}
+
+fn fmt_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn model_from_jsonl_chunk(chunk: &str) -> String {
+    for line in chunk.lines().rev() {
+        if !line.contains("\"model") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        for cand in [
+            v.get("modelId").and_then(Value::as_str),
+            v.pointer("/message/model").and_then(Value::as_str),
+            v.pointer("/payload/model").and_then(Value::as_str),
+            v.get("model").and_then(Value::as_str),
+        ] {
+            if let Some(m) = cand && !m.is_empty() && m != "<synthetic>" {
+                return m.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn session_file_meta(path: &str) -> (String, String) {
+    let Ok(mut f) = File::open(path) else {
+        return (String::new(), String::new());
+    };
+    let meta = f.metadata().ok();
+    let age = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| fmt_age(d.as_secs()))
+        .unwrap_or_default();
+    let len = meta.map(|m| m.len()).unwrap_or(0);
+    let tail_start = len.saturating_sub(131_072);
+    let mut model = String::new();
+    if tail_start == 0 || f.seek(SeekFrom::Start(tail_start)).is_ok() {
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_ok() {
+            model = model_from_jsonl_chunk(&String::from_utf8_lossy(&buf));
+        }
+    }
+    if model.is_empty() && tail_start > 0 && f.seek(SeekFrom::Start(0)).is_ok() {
+        let mut head = vec![0u8; 32_768];
+        if let Ok(n) = f.read(&mut head) {
+            model = model_from_jsonl_chunk(&String::from_utf8_lossy(&head[..n]));
+        }
+    }
+    (model, age)
+}
+
+fn models_from_chat_log() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(f) = File::open(default_log_path()) else {
+        return out;
+    };
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(rec) = serde_json::from_str::<ChatRecord>(&line) else {
+            continue;
+        };
+        let who = rec.from_sender.split(' ').next().unwrap_or("");
+        if !rec.from_pane.is_empty()
+            && let Some((_, rest)) = who.split_once('[')
+            && let Some((m, _)) = rest.split_once(']')
+            && !m.is_empty()
+        {
+            out.insert(rec.from_pane, m.to_string());
+        }
+    }
+    out
+}
+
+pub fn list_peers(machine: Option<&str>, resolve_details: bool) -> Result<Vec<PeerInfo>, String> {
+    let resp = herdr_json(&["agent", "list"], machine)?;
+    let arr = resp
+        .pointer("/result/agents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "herdr agent list returned no agents array".to_string())?;
+
+    let mut tab_labels: HashMap<String, String> = HashMap::new();
+    if let Ok(tabs) = herdr_json(&["tab", "list"], machine)
+        && let Some(tarr) = tabs.pointer("/result/tabs").and_then(Value::as_array)
+    {
+        for t in tarr {
+            if let (Some(tid), Some(lbl)) = (
+                t.get("tab_id").and_then(Value::as_str),
+                t.get("label").and_then(Value::as_str),
+            ) {
+                let clean = TAB_NUM_RE.replace(lbl, "").trim().to_string();
+                if !clean.is_empty() {
+                    tab_labels.insert(tid.to_string(), clean);
+                }
+            }
+        }
+    }
+
+    let self_pane = if machine.is_none() { env::var("HERDR_PANE_ID").unwrap_or_default() } else { String::new() };
+    let pi_model = env::var("PI_MODEL").unwrap_or_default();
+    let log_models = if resolve_details && machine.is_none() { models_from_chat_log() } else { HashMap::new() };
+
+    let mut peers = Vec::with_capacity(arr.len());
+    let mut unnamed: Vec<(usize, String)> = Vec::new();
+    for a in arr {
+        let Some(pane_id) = a.get("pane_id").and_then(Value::as_str) else { continue };
+        let harness = a.get("agent").and_then(Value::as_str).unwrap_or("").to_string();
+        let status = a.get("agent_status").and_then(Value::as_str).unwrap_or("").to_string();
+        let focused = a.get("focused").and_then(Value::as_bool).unwrap_or(false);
+        let cwd = a
+            .get("foreground_cwd").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .or_else(|| a.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .unwrap_or("").to_string();
+        let is_self = !self_pane.is_empty() && pane_id == self_pane;
+        let sess_kind = a.pointer("/agent_session/kind").and_then(Value::as_str).unwrap_or("");
+        let sess_val = a.pointer("/agent_session/value").and_then(Value::as_str).unwrap_or("");
+        let session = session_id(sess_kind, sess_val);
+
+        let mut name = a.get("label").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .or_else(|| a.get("agent_name").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(String::from).unwrap_or_default();
+        if name.is_empty()
+            && let Some(tl) = a.get("tab_id").and_then(Value::as_str).and_then(|t| tab_labels.get(t))
+            && tl.to_lowercase() != harness.to_lowercase()
+        {
+            name = tl.clone();
+        }
+        if name.is_empty() && let Some(tt) = a.get("terminal_title").and_then(Value::as_str) {
+            name = pi_title_name(tt);
+        }
+
+        let (mut model, mut age) = (String::new(), String::new());
+        if resolve_details && machine.is_none() {
+            if sess_kind == "path" && !sess_val.is_empty() {
+                (model, age) = session_file_meta(sess_val);
+            }
+            if is_self && harness == "pi" && !pi_model.is_empty() {
+                model = pi_model.clone();
+            }
+            if model.is_empty() && let Some(m) = log_models.get(pane_id) {
+                model = m.clone();
+            }
+            if name.is_empty() && !sess_val.is_empty() {
+                let key = if sess_kind == "path" { sess_val.to_string() } else { format!("{harness}:{sess_val}") };
+                unnamed.push((peers.len(), key));
+            }
+        }
+
+        peers.push(PeerInfo { pane_id: pane_id.to_string(), is_self, name, model, harness, status, focused, age, session, cwd });
+    }
+
+    if !unnamed.is_empty() && on_path("asf") {
+        let keys: Vec<&str> = unnamed.iter().map(|(_, k)| k.as_str()).collect();
+        if let Ok(out) = Command::new("asf").arg("title").args(&keys).output() && out.status.success() {
+            for ((idx, _), line) in unnamed.iter().zip(String::from_utf8_lossy(&out.stdout).lines()) {
+                if !line.trim().is_empty() {
+                    peers[*idx].name = line.trim().to_string();
+                }
+            }
+        }
+    }
+    Ok(peers)
+}
+
+pub fn run_peers(args: PeersArgs) -> Result<ExitCode, String> {
+    if args.machine.is_none() && env::var("HERDR_ENV").as_deref() != Ok("1") {
+        return Err("Refused: not inside Herdr (HERDR_ENV != 1)".to_string());
+    }
+    let mut peers = list_peers(args.machine.as_deref(), true)?;
+    if args.workspace {
+        let ws = env::var("HERDR_WORKSPACE_ID").ok().filter(|s| !s.is_empty())
+            .or_else(|| env::var("HERDR_PANE_ID").ok().and_then(|p| p.split(':').next().map(String::from)))
+            .unwrap_or_default();
+        if !ws.is_empty() {
+            peers.retain(|p| p.pane_id.starts_with(&format!("{ws}:")));
+        }
+    }
+    if args.cwd && let Ok(cur) = env::current_dir() {
+        let cur_s = cur.to_string_lossy();
+        peers.retain(|p| p.cwd == cur_s.as_ref());
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&peers).map_err(|e| format!("json error: {e}"))?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    fn dash(s: &str) -> &str { if s.is_empty() { "-" } else { s } }
+    let mut rows: Vec<[String; 9]> = vec![[
+        "PANE".into(), "YOU".into(), "NAME".into(), "MODEL".into(), "HARNESS".into(),
+        "STATUS".into(), "AGE".into(), "CWD".into(), "SESSION".into(),
+    ]];
+    for p in &peers {
+        rows.push([
+            p.pane_id.clone(),
+            if p.is_self { "*".into() } else { String::new() },
+            dash(&p.name).into(),
+            dash(&p.model).into(),
+            dash(&p.harness).into(),
+            if p.focused { format!("{}*", p.status) } else { p.status.clone() },
+            dash(&p.age).into(),
+            dash(&p.cwd).into(),
+            dash(&p.session).into(),
+        ]);
+    }
+    let mut w = [0usize; 8];
+    for r in &rows {
+        for i in 0..8 { w[i] = w[i].max(r[i].chars().count()); }
+    }
+    for r in &rows {
+        println!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {:<w7$}  {}",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
+            w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4], w5 = w[5], w6 = w[6], w7 = w[7],
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,5 +1420,31 @@ mod tests {
         assert!(log_chat_to(&link, &rec).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_session_model_id_age_and_pi_title() {
+        assert_eq!(pi_title_name("π - research_scout - my-repo"), "research_scout");
+        assert_eq!(pi_title_name("(box) my-repo: agy"), "");
+        assert_eq!(
+            session_id("path", "/tmp/2026-12-28T23-25-53-162Z_01a2bef9-8489.jsonl"),
+            "01a2bef9-8489"
+        );
+        assert_eq!(session_id("id", "9126d592-5b54"), "9126d592-5b54");
+        assert_eq!(fmt_age(45), "45s");
+        assert_eq!(fmt_age(180), "3m");
+        assert_eq!(fmt_age(7200), "2h");
+
+        let pi_jsonl = concat!(
+            r#"{"type":"model_change","modelId":"gpt-5"}"#, "\n",
+            r#"{"type":"model_change","modelId":"claude-sonnet-4-6"}"#, "\n",
+        );
+        assert_eq!(model_from_jsonl_chunk(pi_jsonl), "claude-sonnet-4-6");
+
+        let claude_jsonl = concat!(
+            r#"{"message":{"model":"claude-opus-4-6"}}"#, "\n",
+            r#"{"message":{"model":"<synthetic>"}}"#, "\n",
+        );
+        assert_eq!(model_from_jsonl_chunk(claude_jsonl), "claude-opus-4-6");
     }
 }
