@@ -124,8 +124,35 @@ fn herdr_json(args: &[&str], machine: Option<&str>) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid herdr JSON: {e}"))
 }
 
+fn resolve_peer_pane(target: &str, peers: &[PeerInfo]) -> Result<Option<String>, String> {
+    let matches: Vec<&str> = peers
+        .iter()
+        .filter(|p| !p.name.is_empty() && p.name.eq_ignore_ascii_case(target))
+        .map(|p| p.pane_id.as_str())
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(Some((*only).to_string())),
+        [] => Ok(None),
+        many => Err(format!(
+            "Refused: ambiguous target '{target}' matches {} — use a pane ID.",
+            many.join(", ")
+        )),
+    }
+}
+
 fn fetch_agent(target: &str, machine: Option<&str>) -> Result<Value, String> {
-    let resp = herdr_json(&["agent", "get", target], machine)?;
+    let resp = match herdr_json(&["agent", "get", target], machine) {
+        Ok(v) => v,
+        Err(orig_err) => {
+            if let Ok(peers) = list_peers(machine, false)
+                && let Some(pid) = resolve_peer_pane(target, &peers)?
+            {
+                herdr_json(&["agent", "get", &pid], machine)?
+            } else {
+                return Err(orig_err);
+            }
+        }
+    };
     let agent = resp
         .pointer("/result/agent")
         .cloned()
@@ -1446,5 +1473,22 @@ mod tests {
             r#"{"message":{"model":"<synthetic>"}}"#, "\n",
         );
         assert_eq!(model_from_jsonl_chunk(claude_jsonl), "claude-opus-4-6");
+
+        let mk = |pane_id: &str, name: &str| PeerInfo {
+            pane_id: pane_id.into(),
+            is_self: false,
+            name: name.into(),
+            model: String::new(),
+            harness: "agy".into(),
+            status: "idle".into(),
+            focused: false,
+            age: String::new(),
+            session: String::new(),
+            cwd: "/tmp".into(),
+        };
+        let peers = vec![mk("w1:p1", "scout"), mk("w2:p1", "dup"), mk("w2:p2", "dup")];
+        assert_eq!(resolve_peer_pane("SCOUT", &peers).unwrap().as_deref(), Some("w1:p1"));
+        assert_eq!(resolve_peer_pane("missing", &peers).unwrap(), None);
+        assert!(resolve_peer_pane("dup", &peers).unwrap_err().contains("w2:p1, w2:p2"));
     }
 }
