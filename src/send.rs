@@ -531,7 +531,12 @@ pub fn log_chat_to(path: &Path, rec: &ChatRecord) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+fn libc_o_nofollow() -> i32 {
+    0o100000
+}
+
+#[cfg(all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64"))))]
 fn libc_o_nofollow() -> i32 {
     0o400000
 }
