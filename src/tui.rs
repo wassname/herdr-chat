@@ -231,8 +231,9 @@ fn parse_sender(rec: &ChatRecord) -> (String, String, String, String, String) {
     if who.is_empty() {
         return (pane.to_string(), String::new(), String::new(), String::new(), project);
     }
-    if who.contains('@') && !who.contains(':') {
-        let (left, harness) = who.rsplit_once('@').unwrap();
+    if !who.contains(':')
+        && let Some((left, harness)) = who.rsplit_once('@')
+    {
         if let Some(inner) = left.strip_suffix(']')
             && let Some((name, model)) = inner.split_once('[')
         {

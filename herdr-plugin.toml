@@ -1,6 +1,6 @@
 id = "herdr-chat"
 name = "Herdr Chat"
-version = "0.1.0"
+version = "0.1.1"
 min_herdr_version = "0.9.3"
 platforms = ["linux", "macos"]
 description = "Safer peer messaging CLI (`herdr-chat send`) and terminal chat viewer (`herdr-chat tui`) for Herdr panes."

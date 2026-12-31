@@ -1,11 +1,14 @@
 [package]
 name = "herdr-chat"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Safer peer messaging wrapper and IRC/Matrix-style ratatui viewer for Herdr panes"
 repository = "https://github.com/wassname/herdr-chat"
+readme = "README.md"
 license = "MIT"
+keywords = ["herdr", "tui", "ratatui", "chat", "agents"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -17,6 +20,9 @@ serde_json = "1"
 tui-input = { version = "0.15", default-features = false, features = ["crossterm"] }
 tui-markdown = { version = "0.3", default-features = false }
 unicode-width = "0.2"
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 lto = "thin"
